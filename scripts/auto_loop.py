@@ -44,9 +44,22 @@ def main():
     replenished = False
     pool_after = len(nodes)
     if alive < 12:
+        orig_seed = open(f"{SEEDS}/jp.yaml","rb").read()
+        orig_seen = open(f"{SEEDS}/seen.json","rb").read() if os.path.exists(f"{SEEDS}/seen.json") else None
         from replenish_both import process
-        pool_after = process("JP", 12)
-        replenished = True
+        for _ in range(4):
+            pool_after = process("JP", 12)
+            print(f"RESULT LOOP replenish_round pool={pool_after}", flush=True)
+            if pool_after >= 12:
+                break
+        if pool_after < alive:
+            # Never shrink below currently-alive count
+            open(f"{SEEDS}/jp.yaml","wb").write(orig_seed)
+            if orig_seen: open(f"{SEEDS}/seen.json","wb").write(orig_seen)
+            pool_after = len(nodes)
+            print("RESULT LOOP guard=kept-original", flush=True)
+        else:
+            replenished = True
     save_state()
     status = {"ts": int(time.time()), "alive_before": alive,
               "dead": len(res) - alive, "total": len(res),
