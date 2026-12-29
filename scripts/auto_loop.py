@@ -43,7 +43,11 @@ def main():
           f"total={len(res)}", flush=True)
     replenished = False
     pool_after = len(nodes)
-    if len(res) - alive >= 2:  # early trigger: dead>=2, don't wait for 5
+    from replenish import BLOCKED_EXITS
+    blocked_present = any(n.get("server") in BLOCKED_EXITS for n in nodes)
+    if blocked_present:
+        print("RESULT LOOP blocked_exit_present=1 force_replenish=1", flush=True)
+    if len(res) - alive >= 2 or blocked_present:  # dead>=2, or FlClash-flagged exit in pool
         orig_seed = open(f"{SEEDS}/jp.yaml","rb").read()
         orig_seen = open(f"{SEEDS}/seen.json","rb").read() if os.path.exists(f"{SEEDS}/seen.json") else None
         from replenish_both import process
@@ -52,8 +56,9 @@ def main():
             print(f"RESULT LOOP replenish_round pool={pool_after}", flush=True)
             if pool_after >= 12:
                 break
-        if pool_after < alive:
-            # Never shrink below currently-alive count
+        if pool_after < alive and not blocked_present:
+            # Never shrink below currently-alive count (unless removing a
+            # FlClash-flagged exit, which must go even if pool shrinks)
             open(f"{SEEDS}/jp.yaml","wb").write(orig_seed)
             if orig_seen: open(f"{SEEDS}/seen.json","wb").write(orig_seen)
             pool_after = len(nodes)
@@ -63,7 +68,7 @@ def main():
     save_state()
     status = {"ts": int(time.time()), "alive_before": alive,
               "dead": len(res) - alive, "total": len(res),
-              "replenished": replenished, "pool_after": pool_after, "threshold_dead": 2,
+              "replenished": replenished, "pool_after": pool_after, "threshold_dead": 2, "blocked_removed": blocked_present,
               "run_id": os.environ.get("GITHUB_RUN_ID", "")}
     json.dump(status, open("status.json", "w"), indent=1)
     print(f"RESULT LOOP done pool_after={pool_after} "
