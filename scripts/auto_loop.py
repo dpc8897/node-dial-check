@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Auto closed loop (public repo): dial JP seeds, if any dead run
+replenish to 12, encrypt seed+seen bundle to state.enc, write status.json
+(no IPs). Private repo pulls state.enc and decrypts into its seed."""
+import base64, gzip, json, os, sys, time
+from concurrent.futures import ThreadPoolExecutor
+import yaml
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from state_crypto import encrypt_bundle, decrypt_bundle
+import jp_seed_dial
+
+SEEDS = "rootfs/etc/app/seeds"
+os.makedirs(SEEDS, exist_ok=True)
+
+def load_state():
+    if os.path.exists("state.enc"):
+        files = decrypt_bundle(open("state.enc", "rb").read())
+        open(f"{SEEDS}/jp.yaml", "wb").write(files["jp.yaml"])
+        if "seen.json" in files:
+            open(f"{SEEDS}/seen.json", "wb").write(files["seen.json"])
+        print("RESULT LOOP state=encrypted-blob", flush=True)
+    else:
+        seed = gzip.decompress(base64.b64decode(os.environ["JP_SEED_B64"]))
+        open(f"{SEEDS}/jp.yaml", "wb").write(seed)
+        if os.environ.get("SEEN_B64"):
+            seen = gzip.decompress(base64.b64decode(os.environ["SEEN_B64"]))
+            open(f"{SEEDS}/seen.json", "wb").write(seen)
+        print("RESULT LOOP state=initial-secret", flush=True)
+
+def save_state():
+    files = {"jp.yaml": open(f"{SEEDS}/jp.yaml", "rb").read()}
+    if os.path.exists(f"{SEEDS}/seen.json"):
+        files["seen.json"] = open(f"{SEEDS}/seen.json", "rb").read()
+    open("state.enc", "wb").write(encrypt_bundle(files))
+
+def main():
+    load_state()
+    nodes = (yaml.safe_load(open(f"{SEEDS}/jp.yaml")) or {}).get("proxies") or []
+    with ThreadPoolExecutor(12) as ex:
+        res = list(ex.map(jp_seed_dial.dial, list(enumerate(nodes))))
+    alive = sum(1 for r in res if r[1])
+    print(f"RESULT LOOP alive_before={alive} dead={len(res)-alive} "
+          f"total={len(res)}", flush=True)
+    replenished = False
+    pool_after = len(nodes)
+    if alive < 12:
+        from replenish_both import process
+        pool_after = process("JP", 12)
+        replenished = True
+    save_state()
+    status = {"ts": int(time.time()), "alive_before": alive,
+              "dead": len(res) - alive, "total": len(res),
+              "replenished": replenished, "pool_after": pool_after,
+              "run_id": os.environ.get("GITHUB_RUN_ID", "")}
+    json.dump(status, open("status.json", "w"), indent=1)
+    print(f"RESULT LOOP done pool_after={pool_after} "
+          f"replenished={replenished}", flush=True)
+
+if __name__ == "__main__":
+    main()

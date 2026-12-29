@@ -1,0 +1,46 @@
+name: auto-loop
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/5 * * * *"
+permissions:
+  contents: write
+concurrency:
+  group: auto-loop
+  cancel-in-progress: false
+jobs:
+  loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps and mihomo
+        run: |
+          pip install pyyaml cryptography
+          curl -sL -o /tmp/mihomo.gz https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-linux-amd64-v1.19.36.gz
+          gunzip -f /tmp/mihomo.gz
+          chmod +x /tmp/mihomo
+      - name: Dial and replenish if dead
+        env:
+          MIHOMO: /tmp/mihomo
+          JP_SEED_B64: ${{ secrets.JP_SEED_B64 }}
+          SEEN_B64: ${{ secrets.SEEN_B64 }}
+          SEED_AES_KEY: ${{ secrets.SEED_AES_KEY }}
+        run: |
+          set -o pipefail
+          python3 scripts/auto_loop.py 2>&1 | sed -E 's/\b[0-9]{1,3}(\.[0-9]{1,3}){3}\b/<ip>/g'
+      - name: Commit encrypted state and status
+        run: |
+          git config user.name "auto-loop"
+          git config user.email "actions@github.com"
+          git add state.enc status.json
+          if git diff --cached --quiet; then
+            echo "no change"
+          else
+            git commit -m "auto-loop: encrypted seed state + status"
+            git pull --rebase origin main
+            git push
+          fi
