@@ -43,3 +43,15 @@ jobs:
             git pull --rebase origin main
             git push
           fi
+      - name: Push result to Xiaohei (ntfy relay, counts only)
+        if: always()
+        env:
+          NOTIFY_TOPIC: ${{ secrets.NOTIFY_TOPIC }}
+        run: |
+          if [ -n "$NOTIFY_TOPIC" ] && [ -f status.json ]; then
+            curl -s -m 15 -H "Title: auto-loop result" -H "Tags: jp" \
+              --data-binary @status.json "https://ntfy.sh/$NOTIFY_TOPIC" || true
+            echo "pushed status to notify relay"
+          else
+            echo "notify topic not set, skip"
+          fi
