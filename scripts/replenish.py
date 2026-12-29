@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+"""Replenish clean VPN Gate nodes. Criteria (chen 2026-12-28 18:27
+relaxed, 18:30 tightened, 19:58 three-source fallback approved):
+clean, low fraud, fast; datacenter/Business/home all OK (hosting
+never disqualifies), no risk flag in any checkable source. Fast
+first (advertised speed, then measured mbps). Exit gate: when
+proxycheck answers it must be proxy=no, risk=0, non-protocol type
+(OpenVPN/Shadowsocks etc. fail) and a mark is never overridden;
+when proxycheck has no data (free quota exhausted), three-source
+clean counts instead: ip-api proxy=false (hosting may be true),
+IP2Location is_proxy=false, Scamalytics fraud known and <30, every
+one present and clean. all-source (proxycheck checked) and
+three-source (proxycheck unchecked) are counted separately, never
+mixed. Stable (dial, then re-dial once; both must pass). Returns
+proxy dicts, fastest first."""
+import base64, csv, io, json, os, re, subprocess, sys, tempfile, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+POOL = "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/pool/servers.json"
+RAW = "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/"
+OFFICIAL = ("https://www.vpngate.net/api/iphone/", "http://www.vpngate.net/api/iphone/")
+
+def get(url, timeout=40, data=None, headers=None):
+    req = urllib.request.Request(url, data=data, headers=headers or {"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+def ipapi_batch(ips):
+    out = {}
+    for i in range(0, len(ips), 100):
+        chunk = ips[i:i+100]
+        payload = json.dumps([{"query": ip, "fields": "status,countryCode,city,isp,hosting,proxy,query"} for ip in chunk]).encode()
+        for attempt in range(3):
+            try:
+                for a in json.loads(get("http://ip-api.com/batch", 30, payload, {"Content-Type": "application/json"})):
+                    if a.get("status") == "success":
+                        out[a["query"]] = a
+                break
+            except Exception as e:
+                print("ipapi fail", attempt, e, flush=True)
+                time.sleep(4)
+        time.sleep(1)
+    return out
+
+def proxycheck(ips):
+    out = {}
+    for i in range(0, len(ips), 10):
+        chunk = ips[i:i+10]
+        try:
+            j = json.loads(get(f"https://proxycheck.io/v2/{','.join(chunk)}?vpn=1&risk=1", 40))
+            for ip in chunk:
+                if ip in j:
+                    out[ip] = j[ip]
+        except Exception as e:
+            print("proxycheck fail", e, flush=True)
+        time.sleep(1)
+    return out
+
+PROTOCOL_TYPES = {"openvpn", "shadowsocks", "vpn", "proxy", "tor",
+                  "socks", "socks4", "socks5", "http", "https"}
+
+def clean_pc(v):
+    return bool(v) and v.get("proxy") == "no" and (v.get("risk") or 0) == 0
+
+def pc_all_clean(v):
+    """proxycheck leg of the all-source gate: present, proxy=no, risk=0,
+    and a known non-protocol connection type."""
+    return (clean_pc(v) and bool(v.get("type"))
+            and str(v["type"]).lower() not in PROTOCOL_TYPES)
+
+def fraud(ip):
+    for attempt in range(3):
+        try:
+            h = get(f"https://scamalytics.com/ip/{ip}", 20)
+            m = re.search(r"Fraud Score:\s*(\d+)", h)
+            if m:
+                return int(m.group(1))
+        except Exception:
+            pass
+        time.sleep(2)
+    return None
+
+def ip2location(ips):
+    """Free no-key IP2Location (1000/day/IP, verified 2026-12-28):
+    returns {ip: entry} with is_proxy flag. Empty on failure."""
+    def one(ip):
+        try:
+            j = json.loads(get(f"https://api.ip2location.io/?ip={ip}", 15))
+            return ip, j if "is_proxy" in j else None
+        except Exception:
+            return ip, None
+    out = {}
+    ips = list(dict.fromkeys(ips))
+    for attempt in range(3):
+        todo = [ip for ip in ips if ip not in out]
+        if not todo:
+            break
+        if attempt:
+            time.sleep(5 * attempt)
+        with ThreadPoolExecutor(4) as ex:
+            for ip, j in ex.map(one, todo):
+                if j:
+                    out[ip] = j
+    return out
+
+def pc_marked(v):
+    """proxycheck answered AND flags the IP: proxy!=no, risk>0, or a
+    protocol type. A mark is never overridden by other sources."""
+    if not v:
+        return False
+    if v.get("proxy") not in (None, "no") or (v.get("risk") or 0) != 0:
+        return True
+    t = v.get("type")
+    return bool(t) and str(t).lower() in PROTOCOL_TYPES
+
+def risk_clean(ip, ia_entry, pc_entry, fraud_val, ip2_entry=None):
+    """Risk gate (chen 2026-12-28 18:30 all-source, 19:58 fallback):
+    proxycheck data present must be clean (proxy=no/risk=0/non-protocol
+    type), a mark never overridden; proxycheck no data (quota out)
+    falls back to three-source clean. Either way ip-api proxy=false,
+    IP2Location is_proxy=false and fraud known <30 must all be present
+    and clean. Returns (clean, source): source is "all-source" when
+    proxycheck checked clean, "three-source" when it had no data."""
+    if fraud_val is None or fraud_val >= 30:
+        return False, "fraud-unknown-or-high"
+    if pc_marked(pc_entry):
+        return False, "proxycheck-marked"
+    a = ia_entry or {}
+    if a.get("proxy") is not False:
+        return False, "ipapi-proxy-or-unknown"
+    if not ip2_entry or ip2_entry.get("is_proxy") is not False:
+        return False, "ip2proxy-or-unknown"
+    if pc_all_clean(pc_entry):
+        return True, "all-source"
+    return True, "three-source"
+
+def block(cfg, tag):
+    a, b = cfg.find(f"<{tag}>"), cfg.find(f"</{tag}>")
+    return cfg[a+len(tag)+2:b].strip() if a >= 0 and b > a else ""
+
+def _doh(name, fallback):
+    """Resolve test hosts OUTSIDE the tunnel (local scripts do this too):
+    DNS through a fresh OpenVPN tunnel often fails, which made every
+    Actions dial look dead even when the tunnel was up."""
+    try:
+        j = json.loads(get(f"https://cloudflare-dns.com/dns-query?name={name}&type=A",
+                           10, headers={"accept": "application/dns-json",
+                                        "User-Agent": "Mozilla/5.0"}))
+        a = [r["data"] for r in j.get("Answer", []) if r.get("type") == 1]
+        return a[0] if a else fallback
+    except Exception:
+        return fallback
+
+IPIFY_IP = _doh("api.ipify.org", "104.26.12.205")
+SPEED_IP = _doh("speed.cloudflare.com", "162.159.140.220")
+
+def fetch_node(x):
+    if x.get("ovpn_b64"):
+        try:
+            cfg = base64.b64decode(x["ovpn_b64"]).decode("utf-8", "replace")
+        except Exception:
+            return None
+        return parse_node(cfg)
+    cfg = None
+    for att in range(2):
+        try:
+            cfg = base64.b64decode(json.loads(get(RAW + x["config"]["path"], 30))["openvpn_config_base64"]).decode("utf-8", "replace")
+            break
+        except Exception:
+            if att == 1:
+                return None
+            time.sleep(2)
+    return parse_node(cfg)
+
+def parse_node(cfg):
+    server = port = proto = None
+    cipher, auth = "AES-128-CBC", "SHA1"
+    for line in cfg.splitlines():
+        f = line.split()
+        if len(f) >= 3 and f[0] == "remote":
+            server, port = f[1], int(f[2])
+        elif len(f) >= 2 and f[0] == "proto":
+            proto = f[1]
+        elif len(f) >= 2 and f[0] == "cipher":
+            cipher = f[1]
+        elif len(f) >= 2 and f[0] == "auth":
+            auth = f[1]
+    if not server or not proto or not (proto.startswith("tcp") or proto.startswith("udp")):
+        return None
+    return {"name": "tmp", "type": "openvpn", "server": server, "port": port,
+            "proto": "udp" if proto.startswith("udp") else "tcp",
+            "cipher": cipher, "auth": auth, "ca": block(cfg, "ca"),
+            "cert": block(cfg, "cert"), "key": block(cfg, "key")}
+
+def dial(args):
+    """Dial one node via mihomo; return (node, exit_ip, mbps)."""
+    import yaml
+    i, node, mihomo = args
+    port = 19000 + i
+    proxy = dict(node, name=f"dial-{i}")
+    conf = {"mixed-port": port, "mode": "global", "log-level": "warning", "ipv6": False,
+            "dns": {"enable": True, "ipv6": False, "nameserver": ["1.1.1.1", "8.8.8.8"]},
+            "proxies": [proxy],
+            "proxy-groups": [{"name": "GLOBAL", "type": "select", "proxies": [proxy["name"]]}]}
+    tmp = tempfile.mkdtemp(prefix=f"dial{i}-")
+    cfg = os.path.join(tmp, "c.yaml")
+    with open(cfg, "w") as f:
+        yaml.safe_dump(conf, f)
+    env = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
+    logf = open(os.path.join(tmp, "mihomo.log"), "w")
+    p = subprocess.Popen([mihomo, "-f", cfg, "-d", tmp], stdout=logf,
+                         stderr=subprocess.STDOUT, env=env)
+    exit_ip, mbps = None, None
+    try:
+        time.sleep(2.5)
+        for _ in range(3):
+            r = subprocess.run(["curl", "-s", "-m", "10", "-x", f"socks5://127.0.0.1:{port}",
+                                "--resolve", f"api.ipify.org:443:{IPIFY_IP}",
+                                "https://api.ipify.org"], capture_output=True, text=True, env=env)
+            if r.returncode == 0 and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", r.stdout.strip()):
+                exit_ip = r.stdout.strip()
+                break
+            time.sleep(1)
+        if exit_ip:
+            r = subprocess.run(["curl", "-s", "-m", "8", "-o", "/dev/null", "-w",
+                                "%{speed_download} %{size_download}", "-x", f"socks5://127.0.0.1:{port}",
+                                "--resolve", f"speed.cloudflare.com:443:{SPEED_IP}",
+                                "https://speed.cloudflare.com/__down?bytes=500000"],
+                               capture_output=True, text=True, env=env)
+            try:
+                spd, size = r.stdout.split()
+                if float(size) >= 200000:
+                    mbps = round(float(spd) * 8 / 1e6, 1)
+            except Exception:
+                pass
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=5)
+        except Exception:
+            p.kill()
+        logf.close()
+    if not exit_ip:
+        try:
+            tail = open(os.path.join(tmp, "mihomo.log")).read().strip().splitlines()[-2:]
+            print("DIALFAIL", node["server"], node["port"], " | ".join(tail)[:1000], flush=True)
+        except Exception:
+            pass
+    print("DIAL", node["server"], node["port"], "exit", exit_ip, "mbps", mbps, flush=True)
+    return node, exit_ip, mbps
+
+def official_entries(country, exclude_ips):
+    """Current VPN Gate official API list (CSV, config inline base64).
+    TCP and UDP configs both count as candidates. Empty on any failure:
+    the mirror pool alone must keep working."""
+    txt = None
+    for url in OFFICIAL:
+        try:
+            txt = get(url, 90)
+            break
+        except Exception as e:
+            print("official fail", url, e, flush=True)
+    if not txt:
+        return []
+    lines = [l for l in txt.splitlines() if l and not l.startswith("*")]
+    out = []
+    try:
+        for r in csv.DictReader(io.StringIO("\n".join(lines))):
+            if r.get("CountryShort") != country or not r.get("IP") or r["IP"] in exclude_ips:
+                continue
+            if not r.get("OpenVPN_ConfigData_Base64"):
+                continue
+            out.append({"ip": r["IP"], "country_code": country,
+                        "speed_bps": int(r.get("Speed") or 0),
+                        "num_vpn_sessions": int(r.get("NumVpnSessions") or 0),
+                        "vpn_probe": {"status": "official"},
+                        "ovpn_b64": r["OpenVPN_ConfigData_Base64"]})
+    except Exception as e:
+        print("official parse fail", e, flush=True)
+        return []
+    return out
+
+EXCLUDE_COUNTRIES = {"CN", "HK", "TW"}
+
+# Exit IPs chen's FlClash flagged 风险 (its risk DB source is not
+# checkable from here): never admit a node dialing out via these,
+# and seed recheck drops any seed whose dialed exit matches.
+BLOCKED_EXITS = {"133.123.164.14"}  # Pikara/STNet, flagged 2026-12-29
+
+SEEN_PATH = os.path.join(os.environ.get("SEEDS_DIR", "rootfs/etc/app/seeds"), "seen.json")
+
+def load_seen():
+    try:
+        d = json.load(open(SEEN_PATH))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+def save_seen(seen):
+    os.makedirs(os.path.dirname(SEEN_PATH) or ".", exist_ok=True)
+    with open(SEEN_PATH, "w") as f:
+        json.dump(seen, f, sort_keys=True)
+
+def list_countries(exclude=EXCLUDE_COUNTRIES):
+    """All pool countries except CN/HK/TW, most nodes first.
+    One pool fetch; monitor rotates through this list one country/run."""
+    from collections import Counter
+    d = json.loads(get(POOL, 60))
+    c = Counter(x.get("country_code") for x in d["servers"]
+                if x.get("country_code") and x.get("config"))
+    return [cc for cc, _ in c.most_common() if cc not in exclude]
+
+def replenish(country, need, exclude_ips, mihomo):
+    """Return up to `need` new clean proxy dicts for one country,
+    fastest first. Pool capped at 1200 speed-sorted entries (raised from 350 on 2026-12-28: seen exclusion exhausted the 350 slice, risk-clean candidates fell 6->1 over runs #31-34), all-source
+    prefilter on top-150 IPs, at most 500 dial candidates per run."""
+    if country in EXCLUDE_COUNTRIES:
+        print(country, "excluded, skip", flush=True)
+        return []
+    seen = load_seen()
+    seen_ips = set(seen.get(country) or [])
+    exclude_ips = set(exclude_ips) | seen_ips | BLOCKED_EXITS
+    print(country, "seen excluded", len(seen_ips), flush=True)
+    d = json.loads(get(POOL, 60))
+    rank = {"official": -1, "verified": 0, "unknown": 1, "failed": 2, None: 3}
+    by = {}
+    for x in d["servers"]:
+        if x.get("country_code") != country or not x.get("config") or x["ip"] in exclude_ips:
+            continue
+        st = (x.get("vpn_probe") or {}).get("status")
+        if st not in ("verified", "unknown", "failed"):
+            continue
+        if x["ip"] not in by or rank[st] < rank[(by[x["ip"]].get("vpn_probe") or {}).get("status")]:
+            by[x["ip"]] = x
+    off = official_entries(country, exclude_ips)
+    # Merge mirror + official, dedup by IP for mirror rows; official rows
+    # are kept even for a known IP (may carry a different port/UDP config),
+    # exact node duplicates are dropped after fetch_node below.
+    entries = list(by.values()) + off
+    # Verified-probe first, then advertised speed: speed alone is often
+    # inflated on dead volunteers and wastes dial slots.
+    pool = sorted(entries, key=lambda y: (rank[(y.get("vpn_probe") or {}).get("status")],
+                                               -int(y.get("speed_bps") or 0),
+                                               int(y.get("num_vpn_sessions") or 0)))[:1200]
+    print(country, "pool", len(pool), "mirror", len(by), "official", len(off),
+          "union_ip", len({x["ip"] for x in entries}), flush=True)
+    ia = ipapi_batch(sorted({x["ip"] for x in pool}))
+    # Prefilter only: country must match (hosting/Business/home all OK).
+    # The binding all-source risk gate runs on the dialed exit below.
+    home = [x for x in pool if (a := ia.get(x["ip"])) and a["countryCode"] == country]
+    print(country, "ip-api country-match", len(home), flush=True)
+    home_ips = list(dict.fromkeys(x["ip"] for x in home))
+    # All-source prefilter on entry IP (binding gate re-checks the exit
+    # strictly): proxycheck top-150 fastest; ip-api/IP2 prefilter drops
+    # only known-bad marks, unknown survives to the exit gate so a
+    # source quota outage cannot wipe the candidate list.
+    pc = proxycheck(home_ips[:150])
+    # IPs a source actually answered for count as screened: without
+    # this, every run re-checks the same fastest marked slice and
+    # risk-clean candidates stay 0-4 (runs #35-46). Unanswered IPs
+    # (quota gap) are NOT marked seen.
+    checked = set(pc)
+    cand = [x for x in home if pc_all_clean(pc.get(x["ip"]))
+            and (ia.get(x["ip"]) or {}).get("proxy") is not True]
+    # Three-source fallback (chen 2026-12-28 19:58): IPs proxycheck did
+    # not answer for (quota out / beyond top-150) still enter as
+    # candidates when IP2Location is clean and ip-api does not mark
+    # proxy; the binding exit gate re-checks all three sources strictly.
+    rest = [ip for ip in home_ips[:250] if ip not in pc]
+    if rest:
+        ip2 = ip2location(rest)
+        cand += [x for x in home if x["ip"] in ip2
+                 and ip2[x["ip"]].get("is_proxy") is False
+                 and (ia.get(x["ip"]) or {}).get("proxy") is not True]
+        print(country, "proxycheck answered", len(pc),
+              "three-source fallback candidates", len(cand),
+              "of rest", len(rest), flush=True)
+    cand_ip2 = ip2location(list(dict.fromkeys(x["ip"] for x in cand)))
+    cand = [x for x in cand
+            if (cand_ip2.get(x["ip"]) or {}).get("is_proxy") is not True]
+    if len(home) <= 200 and len(cand) < len(home):
+        # Small pool (US ~100): entry-IP prefilter keeps picking dead
+        # volunteers (run #54 dial ok 0/43). Dial every country-match
+        # node instead; the binding exit gate still decides clean.
+        print(country, "small pool, dial all country-match", len(home),
+              "instead of prefiltered", len(cand), flush=True)
+        cand = list(home)
+    cand = cand[:200]
+    print(country, "risk-clean candidates", len(cand), flush=True)
+    # Record screened candidate IPs so next run skips them (chen 2026-12-28).
+    seen[country] = sorted(seen_ips | checked | {x["ip"] for x in cand})
+    save_seen(seen)
+    print(country, "seen now", len(seen[country]), flush=True)
+    with ThreadPoolExecutor(16) as ex:
+        fetched = [n for n in ex.map(fetch_node, cand) if n]
+    seen_nodes, nodes = set(), []
+    for n in fetched:
+        k = (n["server"], n["port"], n["proto"])
+        if k not in seen_nodes:
+            seen_nodes.add(k)
+            nodes.append(n)
+    print(country, "nodes", len(nodes), "tcp", sum(1 for n in nodes if n["proto"] == "tcp"),
+          "udp", sum(1 for n in nodes if n["proto"] == "udp"), flush=True)
+    with ThreadPoolExecutor(50) as ex:
+        res = list(ex.map(dial, [(i, n, mihomo) for i, n in enumerate(nodes)]))
+    ok = [(n, e, s) for n, e, s in res if e]
+    print(country, "dial ok", len(ok), "/", len(res), flush=True)
+    if not ok:
+        return []
+    exits = sorted({e for _, e, _ in ok})
+    eia, epc = ipapi_batch(exits), proxycheck(exits)
+    fr = {ip: fraud(ip) for ip in exits}
+    eip2 = ip2location(exits)  # all-source gate needs IP2 for every exit
+    good = []
+    for n, e, s in ok:
+        a = eia.get(e) or {}
+        print("EXITCHECK", country, n["server"], "exit", e, "cc", a.get("countryCode"),
+              "hosting", a.get("hosting"), "pc", epc.get(e), "fraud", fr.get(e), flush=True)
+        if a.get("countryCode") != country:
+            continue
+        if e in BLOCKED_EXITS:
+            print("RISK", country, e, False, "flclash-flagged-exit", flush=True)
+            continue
+        clean, src = risk_clean(e, a, epc.get(e), fr.get(e), eip2.get(e))
+        print("RISK", country, e, clean, src, flush=True)
+        if not clean:
+            continue
+        # Home label stays strict (chen 2026-12-28 18:28): only exit
+        # proxycheck type=Residential counts as home broadband.
+        # Business/hosting/fallback-unknown nodes may join the pool but
+        # are never labelled or counted as home.
+        exit_type = (epc.get(e) or {}).get("type")
+        n = dict(n, _exit_type=exit_type, _risk_src=src)
+        good.append((-(s or 0), fr[e], n, e, s))
+        print("PASS", country, n["server"], "exit", e, "mbps", s,
+              "fraud", fr.get(e), "exit_type", exit_type, "src", src,
+              "kind", "home" if exit_type == "Residential" else "nonhome",
+              flush=True)
+    good.sort(key=lambda t: (t[0], t[1]))
+    # Stability: re-dial each passing node once; only nodes that connect
+    # again (same exit) count. Final order by slower of the two speeds.
+    seen, cand2 = set(), []
+    for _, frv, n, e, s in good:
+        if n["server"] in seen:
+            continue
+        seen.add(n["server"])
+        cand2.append((n, e, s, frv))
+    stable = []
+    if cand2:
+        with ThreadPoolExecutor(50) as ex:
+            res2 = list(ex.map(dial, [(1000 + i, n, mihomo)
+                                      for i, (n, e, s, frv) in enumerate(cand2)]))
+        for (n, e, s, frv), (_, e2, s2) in zip(cand2, res2):
+            ok2 = bool(e2) and e2 == e and s and s2 \
+                and min(s, s2) >= 0.5 \
+                and min(s, s2) / max(s, s2) >= 0.3
+            print("REDIAL", country, n["server"], "exit", e2, "mbps", s2,
+                  "stable" if ok2 else "UNSTABLE", flush=True)
+            if ok2:
+                stable.append((-(min(s or 0, s2 or 0)), frv, n))
+    stable.sort(key=lambda t: (t[0], t[1]))
+    print(country, "stable", len(stable), "/", len(cand2), flush=True)
+    return [n for _, _, n in stable[:need]]
+
+if __name__ == "__main__":
+    print(replenish(sys.argv[1], int(sys.argv[2]), set(), sys.argv[3] if len(sys.argv) > 3 else "mihomo"))

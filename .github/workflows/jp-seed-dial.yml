@@ -1,0 +1,31 @@
+name: jp-seed-dial
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dial:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install deps and mihomo
+        run: |
+          pip install pyyaml
+          curl -sL -o /tmp/mihomo.gz https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-linux-amd64-v1.19.36.gz
+          gunzip -f /tmp/mihomo.gz
+          chmod +x /tmp/mihomo
+      - name: Materialize seed from secret (runner only, never committed)
+        env:
+          JP_SEED_B64: ${{ secrets.JP_SEED_B64 }}
+        run: |
+          mkdir -p rootfs/etc/app/seeds
+          printf '%s' "$JP_SEED_B64" | base64 -d > rootfs/etc/app/seeds/jp.yaml
+          test -s rootfs/etc/app/seeds/jp.yaml
+      - name: Dial JP seeds (read-only)
+        env:
+          MIHOMO: /tmp/mihomo
+        run: python3 scripts/jp_seed_dial.py
