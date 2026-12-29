@@ -1,11 +1,11 @@
 {
- "ts": 1798564414,
- "alive_before": 11,
- "dead": 1,
+ "ts": 1798566613,
+ "alive_before": 8,
+ "dead": 4,
  "total": 12,
- "replenished": false,
+ "replenished": true,
  "pool_after": 12,
  "threshold_dead": 2,
  "blocked_removed": false,
- "run_id": "52572191710"
+ "run_id": "52578499101"
 }
