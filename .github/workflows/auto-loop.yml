@@ -3,6 +3,8 @@ on:
   workflow_dispatch:
   schedule:
     - cron: "*/5 * * * *"
+    - cron: "2-59/5 * * * *"
+    - cron: "4-59/5 * * * *"
 permissions:
   contents: write
 concurrency:
@@ -14,9 +16,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - name: Install deps and mihomo
         run: |
           pip install pyyaml cryptography

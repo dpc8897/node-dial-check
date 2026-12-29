@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Auto closed loop (public repo): dial JP seeds, if any dead run
+"""Auto closed loop (public repo): dial JP seeds, if >=2 dead run
 replenish to 12, encrypt seed+seen bundle to state.enc, write status.json
 (no IPs). Private repo pulls state.enc and decrypts into its seed."""
 import base64, gzip, json, os, sys, time
@@ -43,7 +43,7 @@ def main():
           f"total={len(res)}", flush=True)
     replenished = False
     pool_after = len(nodes)
-    if alive < 12:
+    if len(res) - alive >= 2:  # early trigger: dead>=2, don't wait for 5
         orig_seed = open(f"{SEEDS}/jp.yaml","rb").read()
         orig_seen = open(f"{SEEDS}/seen.json","rb").read() if os.path.exists(f"{SEEDS}/seen.json") else None
         from replenish_both import process
@@ -63,7 +63,7 @@ def main():
     save_state()
     status = {"ts": int(time.time()), "alive_before": alive,
               "dead": len(res) - alive, "total": len(res),
-              "replenished": replenished, "pool_after": pool_after,
+              "replenished": replenished, "pool_after": pool_after, "threshold_dead": 2,
               "run_id": os.environ.get("GITHUB_RUN_ID", "")}
     json.dump(status, open("status.json", "w"), indent=1)
     print(f"RESULT LOOP done pool_after={pool_after} "
