@@ -319,29 +319,37 @@ def replenish(country, need, exclude_ips, mihomo):
         return []
     seen = load_seen()
     seen_ips = set(seen.get(country) or [])
-    exclude_ips = set(exclude_ips) | seen_ips | BLOCKED_EXITS
-    print(country, "seen excluded", len(seen_ips), flush=True)
+    base_exclude = set(exclude_ips) | BLOCKED_EXITS
     d = json.loads(get(POOL, 60))
     rank = {"official": -1, "verified": 0, "unknown": 1, "failed": 2, None: 3}
-    by = {}
-    for x in d["servers"]:
-        if x.get("country_code") != country or not x.get("config") or x["ip"] in exclude_ips:
-            continue
-        st = (x.get("vpn_probe") or {}).get("status")
-        if st not in ("verified", "unknown", "failed"):
-            continue
-        if x["ip"] not in by or rank[st] < rank[(by[x["ip"]].get("vpn_probe") or {}).get("status")]:
-            by[x["ip"]] = x
-    off = official_entries(country, exclude_ips)
-    # Merge mirror + official, dedup by IP for mirror rows; official rows
-    # are kept even for a known IP (may carry a different port/UDP config),
-    # exact node duplicates are dropped after fetch_node below.
-    entries = list(by.values()) + off
-    # Verified-probe first, then advertised speed: speed alone is often
-    # inflated on dead volunteers and wastes dial slots.
-    pool = sorted(entries, key=lambda y: (rank[(y.get("vpn_probe") or {}).get("status")],
-                                               -int(y.get("speed_bps") or 0),
-                                               int(y.get("num_vpn_sessions") or 0)))[:1200]
+    def build(excl):
+        by = {}
+        for x in d["servers"]:
+            if x.get("country_code") != country or not x.get("config") or x["ip"] in excl:
+                continue
+            st = (x.get("vpn_probe") or {}).get("status")
+            if st not in ("verified", "unknown", "failed"):
+                continue
+            if x["ip"] not in by or rank[st] < rank[(by[x["ip"]].get("vpn_probe") or {}).get("status")]:
+                by[x["ip"]] = x
+        off = official_entries(country, excl)
+        entries = list(by.values()) + off
+        pool = sorted(entries, key=lambda y: (rank[(y.get("vpn_probe") or {}).get("status")],
+                                                   -int(y.get("speed_bps") or 0),
+                                                   int(y.get("num_vpn_sessions") or 0)))[:1200]
+        return by, off, entries, pool
+    print(country, "seen excluded", len(seen_ips), flush=True)
+    by, off, entries, pool = build(base_exclude | seen_ips)
+    if len(pool) < 50 and seen_ips:
+        # Seen exhausted the candidate pool (JP 2026-12-29: seen=1894,
+        # pool=35, country-match=0, added=0 x4 rounds): reset this
+        # country's seen and re-screen; risk gates unchanged, blocked
+        # exits stay excluded.
+        print(country, "seen reset (pool exhausted)", len(seen_ips), flush=True)
+        seen_ips = set()
+        seen[country] = []
+        save_seen(seen)
+        by, off, entries, pool = build(base_exclude)
     print(country, "pool", len(pool), "mirror", len(by), "official", len(off),
           "union_ip", len({x["ip"] for x in entries}), flush=True)
     ia = ipapi_batch(sorted({x["ip"] for x in pool}))
