@@ -47,7 +47,10 @@ def main():
     blocked_present = any(n.get("server") in BLOCKED_EXITS for n in nodes)
     if blocked_present:
         print("RESULT LOOP blocked_exit_present=1 force_replenish=1", flush=True)
-    if len(res) - alive >= 2 or blocked_present:  # dead>=2, or FlClash-flagged exit in pool
+    force = os.environ.get("FORCE_REPLENISH") == "true"
+    if force:
+        print("RESULT LOOP force_replenish=1", flush=True)
+    if len(res) - alive >= 2 or blocked_present or force:  # dead>=2, FlClash-flagged exit, or manual force (pool<12)
         orig_seed = open(f"{SEEDS}/jp.yaml","rb").read()
         orig_seen = open(f"{SEEDS}/seen.json","rb").read() if os.path.exists(f"{SEEDS}/seen.json") else None
         from replenish_both import process
