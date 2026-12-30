@@ -372,7 +372,7 @@ EXCLUDE_COUNTRIES = {"CN", "HK", "TW"}
 # Exit IPs chen's FlClash flagged 风险 (its risk DB source is not
 # checkable from here): never admit a node dialing out via these,
 # and seed recheck drops any seed whose dialed exit matches.
-BLOCKED_EXITS = {"133.123.164.14", "119.244.197.254", "111.217.25.139", "175.132.193.61", "119.150.56.180"}  # + ASAHI Net, FlClash-flagged 2026-12-30
+BLOCKED_EXITS = {"133.123.164.14", "119.244.197.254", "111.217.25.139", "175.132.193.61", "119.150.56.180", "180.53.69.80"}  # + ASAHI Net flagged, Open Computer Muse region-locked 2026-12-30
 
 SEEN_PATH = os.path.join(os.environ.get("SEEDS_DIR", "rootfs/etc/app/seeds"), "seen.json")
 
