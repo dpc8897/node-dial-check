@@ -21,6 +21,11 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Latest main tip, not the triggering SHA: a queued run must
+          # see the previous run's state.enc commit, else its own
+          # state commit merge-conflicts (run 97, 2026-12-30).
+          ref: main
       - name: Install deps and mihomo
         run: |
           pip install pyyaml cryptography
