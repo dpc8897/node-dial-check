@@ -55,7 +55,7 @@ def ipapi_batch(ips, deadline=None):
                 return None
             try:
                 return {a["query"]: a for a in json.loads(
-                    get("http://ip-api.com/batch", _cap(deadline, 15),
+                    get("http://ip-api.com/batch", _cap(deadline, 8),
                         payload, {"Content-Type": "application/json"}))
                     if a.get("status") == "success"}
             except Exception as e:
@@ -188,7 +188,14 @@ def risk_clean(ip, ia_entry, pc_entry, fraud_val, ip2_entry=None):
         return False, "proxycheck-marked"
     a = ia_entry or {}
     if a.get("proxy") is not False:
-        return False, "ipapi-proxy-or-unknown"
+        # ip-api outage (2026-12-30 runs 136/137: every batch timed
+        # out, screened=0): the ip-api leg may be substituted ONLY
+        # when proxycheck answered fully clean (proxy=no, risk=0,
+        # non-protocol type); fraud<30 and IP2Location clean below
+        # still required, and exit country is then checked via
+        # IP2Location. ip-api marking proxy=true never substitutes.
+        if not (a.get("proxy") is None and pc_all_clean(pc_entry)):
+            return False, "ipapi-proxy-or-unknown"
     if not ip2_entry or ip2_entry.get("is_proxy") is not False:
         return False, "ip2proxy-or-unknown"
     if pc_all_clean(pc_entry):
@@ -452,6 +459,15 @@ def replenish(country, need, exclude_ips, mihomo, deadline=None,
     # The binding all-source risk gate runs on the dialed exit below.
     home = [x for x in pool if (a := ia.get(x["ip"])) and a["countryCode"] == country]
     print(country, "ip-api country-match", len(home), flush=True)
+    if not home and pool:
+        # ip-api down: pool entries already carry the mirror/official
+        # country_code == country, so use that as the PREFILTER only.
+        # The binding exit gate still verifies exit country (ip-api,
+        # or IP2Location when ip-api has no data) plus the full risk
+        # gate, so no admission standard is lowered.
+        home = list(pool)
+        print(country, "ip-api down, pool country_code fallback",
+              len(home), flush=True)
     if not home:
         print(country, "RESULT REPLENISH no country-match (ip-api down?)",
               flush=True)
@@ -544,9 +560,10 @@ def replenish(country, need, exclude_ips, mihomo, deadline=None,
     good = []
     for n, e, s in ok:
         a = eia.get(e) or {}
-        print("EXITCHECK", country, n["server"], "exit", e, "cc", a.get("countryCode"),
+        exit_cc = a.get("countryCode") or (eip2.get(e) or {}).get("country_code")
+        print("EXITCHECK", country, n["server"], "exit", e, "cc", exit_cc,
               "hosting", a.get("hosting"), "pc", epc.get(e), "fraud", fr.get(e), flush=True)
-        if a.get("countryCode") != country:
+        if exit_cc != country:
             continue
         if e in BLOCKED_EXITS:
             print("RISK", country, e, False, "flclash-flagged-exit", flush=True)

@@ -102,10 +102,19 @@ def write_pool(nodes):
     return ordered
 
 def exit_risk_filter(items, deadline):
-    """items: [[node, exit_ip, mbps], ...]. Drop known-bad exits only:
-    blocked exit, proxycheck-marked, ip-api proxy=true, fraud>=30.
-    Unknown sources keep the node (already-verified seed rule)."""
-    exits = [e for _, e, _ in items if e]
+    """items: [[node, exit_ip, mbps, ...], ...] (extra fields kept).
+    Deletion rule for ALREADY-VERIFIED nodes (chen 2026-12-27 lesson:
+    ip-api proxy flag and proxycheck mark each alone mis-kill clean
+    VPN Gate home nodes): drop only a blocked exit, or when at least
+    TWO sources agree bad (proxycheck-marked / ip-api proxy=true /
+    fraud>=30). A single-source mark keeps the node; unknown sources
+    keep it too. Admission of NEW nodes in replenish() is unchanged
+    and stays strict. Per-source counts are logged (no IPs) so a
+    mass-drop round shows which source fired.
+    2026-12-30 runs 136/137: single-source rule dropped 7/10 keepers
+    and 5/9 then 1/4 reserve, final 7/6 <8 hit the guard, formal
+    pool kept its 2 dead nodes and reserve drained 10->4->3."""
+    exits = [it[1] for it in items if it[1]]
     if not exits:
         return items
     with ThreadPoolExecutor(3) as ex:
@@ -114,16 +123,26 @@ def exit_risk_filter(items, deadline):
         f_fr = ex.submit(fraud_batch, exits, deadline)
         pc, ia, fr = f_pc.result(), f_ia.result(), f_fr.result()
     keep, dropped = [], 0
-    for n, e, s in items:
-        bad = (e in BLOCKED_EXITS or pc_marked(pc.get(e))
-               or (ia.get(e) or {}).get("proxy") is True
-               or (fr.get(e) is not None and fr[e] >= 30))
-        if bad:
+    n_pc = n_ia = n_fr = u_pc = u_ia = u_fr = 0
+    for it in items:
+        e = it[1]
+        bad_pc = pc_marked(pc.get(e))
+        bad_ia = (ia.get(e) or {}).get("proxy") is True
+        bad_fr = fr.get(e) is not None and fr[e] >= 30
+        n_pc += bad_pc
+        n_ia += bad_ia
+        n_fr += bad_fr
+        u_pc += pc.get(e) is None
+        u_ia += ia.get(e) is None
+        u_fr += fr.get(e) is None
+        if e in BLOCKED_EXITS or (bad_pc + bad_ia + bad_fr) >= 2:
             dropped += 1
         else:
-            keep.append([n, e, s])
-    if dropped:
-        print(f"RESULT LOOP exit_risk_dropped={dropped}", flush=True)
+            keep.append(it)
+    print(f"RESULT LOOP exit_risk checked={len(items)} pc_marked={n_pc} "
+          f"ipapi_proxy={n_ia} fraud_high={n_fr} pc_unknown={u_pc} "
+          f"ipapi_unknown={u_ia} fraud_unknown={u_fr} "
+          f"exit_risk_dropped={dropped}", flush=True)
     return keep
 
 def dial_many(jobs):
@@ -155,6 +174,7 @@ def main():
     reserve_before = len(reserve)
     replenished = False
     pool_after = len(nodes)
+    alive_after = alive  # true live count in formal pool after round
     formal = list(nodes)
     topped = screened_added = refilled = 0
     replenish_s = 0
@@ -179,14 +199,21 @@ def main():
                 confirmed.append([n, e2, max(speeds) if speeds else None])
             else:
                 print("RESULT LOOP keeper_confirm_failed=1", flush=True)
-        keepers = exit_risk_filter(confirmed, min(r_deadline, time.time() + 75))
-        passing = []
+        passing_pre = []
         for n, (_, al, s2, e2) in zip(reserve, r_dres):
             if (al and e2 not in BLOCKED_EXITS
                     and n.get("server") not in BLOCKED_EXITS
                     and s2 is not None and s2 >= 0.5):
-                passing.append([n, e2, s2])
-        passing = exit_risk_filter(passing, min(r_deadline, time.time() + 75))
+                passing_pre.append([n, e2, s2])
+        passing_pre.sort(key=lambda t: -t[2])
+        # One combined risk check for keepers+reserve: two sequential
+        # calls doubled the ip-api timeout burn (runs 136/137).
+        tagged = ([it + ["k"] for it in confirmed]
+                  + [it + ["r"] for it in passing_pre])
+        checked = exit_risk_filter(tagged,
+                                   min(r_deadline, time.time() + 75))
+        keepers = [it[:3] for it in checked if it[3] == "k"]
+        passing = [it[:3] for it in checked if it[3] == "r"]
         passing.sort(key=lambda t: -t[2])
         need = max(TARGET - len(keepers), 0)
         chosen, leftover = passing[:need], passing[need:]
@@ -223,12 +250,32 @@ def main():
         if len(final) >= 8 or len(nodes) < 8:
             formal = write_pool(final)
             pool_after = len(final)
+            alive_after = len(final)
             reserve.extend(new[short:])
+            replenished = True
+        elif len(confirmed) + min(len(passing_pre),
+                                  max(TARGET - len(confirmed), 0)) >= 8:
+            # Risk filter shrank the pool below the bridge minimum,
+            # but every confirmed keeper + dial-alive reserve node was
+            # already admitted under the strict gate earlier. Saving
+            # alive-only formal + reserve top-up strictly dominates
+            # keeping the original pool with its dead nodes.
+            fill = passing_pre[:max(TARGET - len(confirmed), 0)]
+            merged = [n for n, _, _ in confirmed] + [n for n, _, _ in fill]
+            print(f"RESULT LOOP guard=merged-alive final={len(final)} "
+                  f"merged={len(merged)}", flush=True)
+            formal = write_pool(merged)
+            pool_after = len(merged)
+            alive_after = len(merged)
+            topped = len(fill)
+            screened_added = 0
+            reserve[:] = [n for n, _, _ in passing_pre[len(fill):]] + new
             replenished = True
         else:
             # Never save a pool below the bridge minimum when the old
-            # pool was usable: keep the old formal pool, park every
-            # verified node in the reserve instead.
+            # pool was usable: keep the old formal pool. Reserve keeps
+            # every dial-alive node that passed the dual-source check
+            # (runs 136/137 drained it 10->4->3 on failed rounds).
             print(f"RESULT LOOP guard=kept-original final={len(final)}",
                   flush=True)
             reserve[:] = [n for n, _, _ in passing] + new
@@ -237,6 +284,7 @@ def main():
         replenish_s = round(time.time() - r_start)
         print(f"RESULT LOOP topup topped_from_reserve={topped} "
               f"screened_added={screened_added} pool_after={pool_after} "
+              f"alive_after={alive_after} "
               f"reserve={len(reserve)} replenish_s={replenish_s}", flush=True)
         save_state()  # formal pool safe even if reserve refill is cut
 
@@ -289,7 +337,8 @@ def main():
     save_state()
     status = {"ts": int(time.time()), "alive_before": alive, "dead": dead,
               "total": len(res), "replenished": replenished,
-              "pool_after": pool_after, "threshold_dead": 2,
+              "pool_after": pool_after, "alive_after": alive_after,
+              "threshold_dead": 2,
               "blocked_removed": blocked_present,
               "reserve_count": len(reserve),
               "reserve_target": RESERVE_TARGET,
@@ -302,6 +351,7 @@ def main():
               "run_id": os.environ.get("GITHUB_RUN_ID", "")}
     json.dump(status, open("status.json", "w"), indent=1)
     print(f"RESULT LOOP done pool_after={pool_after} "
+          f"alive_after={alive_after} "
           f"replenished={replenished} reserve_count={len(reserve)} "
           f"topped_from_reserve={topped} reserve_refilled={refilled} "
           f"total_s={status['total_s']}", flush=True)
