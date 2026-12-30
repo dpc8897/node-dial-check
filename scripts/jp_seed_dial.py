@@ -68,7 +68,7 @@ def dial(args):
         logf.close()
     print(f"RESULT JPSEED name={name} alive={1 if exit_ip else 0} "
           f"mbps={mbps}", flush=True)
-    return name, bool(exit_ip), mbps
+    return name, bool(exit_ip), mbps, exit_ip
 
 def main():
     t0 = time.time()
@@ -80,7 +80,7 @@ def main():
     alive = [r for r in res if r[1]]
     print(f"RESULT JPSEED alive={len(alive)} dead={len(res)-len(alive)} "
           f"total={len(res)} elapsed_s={round(time.time()-t0)}", flush=True)
-    for name, ok, mbps in res:
+    for name, ok, mbps, _exit in res:
         print(f"RESULT JPSEED_NODE name={name} alive={1 if ok else 0} "
               f"mbps={mbps}", flush=True)
 

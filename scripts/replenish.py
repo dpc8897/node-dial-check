@@ -25,35 +25,60 @@ def get(url, timeout=40, data=None, headers=None):
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", "replace")
 
-def ipapi_batch(ips):
+# Deadline plumbing (2026-12-30 reserve-pool rework): every slow source
+# takes an optional absolute deadline; timeouts shrink to the remaining
+# budget and loops bail out with partial results instead of dragging a
+# round to the 30-minute workflow kill. deadline=None = old behaviour.
+def _remaining(deadline):
+    return None if deadline is None else deadline - time.time()
+
+def _cap(deadline, default):
+    r = _remaining(deadline)
+    return default if r is None else max(1, min(default, r))
+
+def _expired(deadline, margin=0):
+    r = _remaining(deadline)
+    return r is not None and r <= margin
+
+def ipapi_batch(ips, deadline=None):
     out = {}
     for i in range(0, len(ips), 100):
+        if _expired(deadline, 3):
+            print("ipapi deadline, partial", len(out), flush=True)
+            break
         chunk = ips[i:i+100]
         payload = json.dumps([{"query": ip, "fields": "status,countryCode,city,isp,hosting,proxy,query"} for ip in chunk]).encode()
         for attempt in range(3):
             try:
-                for a in json.loads(get("http://ip-api.com/batch", 30, payload, {"Content-Type": "application/json"})):
+                for a in json.loads(get("http://ip-api.com/batch", _cap(deadline, 30), payload, {"Content-Type": "application/json"})):
                     if a.get("status") == "success":
                         out[a["query"]] = a
                 break
             except Exception as e:
                 print("ipapi fail", attempt, e, flush=True)
-                time.sleep(4)
-        time.sleep(1)
+                if _expired(deadline, 6):
+                    break
+                time.sleep(min(4, _cap(deadline, 4)))
+        if not _expired(deadline, 2):
+            time.sleep(1)
     return out
 
-def proxycheck(ips):
+def proxycheck(ips, deadline=None):
     out = {}
     for i in range(0, len(ips), 10):
+        if _expired(deadline, 3):
+            print("proxycheck deadline, partial", len(out), flush=True)
+            break
         chunk = ips[i:i+10]
         try:
-            j = json.loads(get(f"https://proxycheck.io/v2/{','.join(chunk)}?vpn=1&risk=1", 40))
+            j = json.loads(get(f"https://proxycheck.io/v2/{','.join(chunk)}?vpn=1&risk=1", _cap(deadline, 40)))
             for ip in chunk:
                 if ip in j:
                     out[ip] = j[ip]
         except Exception as e:
             print("proxycheck fail", e, flush=True)
-        time.sleep(1)
+        if not _expired(deadline, 2):
+            time.sleep(1)
     return out
 
 PROTOCOL_TYPES = {"openvpn", "shadowsocks", "vpn", "proxy", "tor",
@@ -68,24 +93,37 @@ def pc_all_clean(v):
     return (clean_pc(v) and bool(v.get("type"))
             and str(v["type"]).lower() not in PROTOCOL_TYPES)
 
-def fraud(ip):
+def fraud(ip, deadline=None):
     for attempt in range(3):
+        if _expired(deadline, 2):
+            return None
         try:
-            h = get(f"https://scamalytics.com/ip/{ip}", 20)
+            h = get(f"https://scamalytics.com/ip/{ip}", _cap(deadline, 20))
             m = re.search(r"Fraud Score:\s*(\d+)", h)
             if m:
                 return int(m.group(1))
         except Exception:
             pass
-        time.sleep(2)
+        if not _expired(deadline, 4):
+            time.sleep(2)
     return None
 
-def ip2location(ips):
+def fraud_batch(ips, deadline=None):
+    """Parallel fraud lookups (was serial: one slow exit could burn
+    3x20s, dozens of exits burned the whole round)."""
+    ips = list(dict.fromkeys(ips))
+    if not ips:
+        return {}
+    with ThreadPoolExecutor(min(16, len(ips))) as ex:
+        vals = list(ex.map(lambda ip: fraud(ip, deadline), ips))
+    return dict(zip(ips, vals))
+
+def ip2location(ips, deadline=None):
     """Free no-key IP2Location (1000/day/IP, verified 2026-12-28):
     returns {ip: entry} with is_proxy flag. Empty on failure."""
     def one(ip):
         try:
-            j = json.loads(get(f"https://api.ip2location.io/?ip={ip}", 15))
+            j = json.loads(get(f"https://api.ip2location.io/?ip={ip}", _cap(deadline, 15)))
             return ip, j if "is_proxy" in j else None
         except Exception:
             return ip, None
@@ -93,10 +131,10 @@ def ip2location(ips):
     ips = list(dict.fromkeys(ips))
     for attempt in range(3):
         todo = [ip for ip in ips if ip not in out]
-        if not todo:
+        if not todo or _expired(deadline, 3):
             break
         if attempt:
-            time.sleep(5 * attempt)
+            time.sleep(min(5 * attempt, _cap(deadline, 5 * attempt)))
         with ThreadPoolExecutor(4) as ex:
             for ip, j in ex.map(one, todo):
                 if j:
@@ -249,14 +287,40 @@ def dial(args):
     print("DIAL", node["server"], node["port"], "exit", exit_ip, "mbps", mbps, flush=True)
     return node, exit_ip, mbps
 
-def official_entries(country, exclude_ips):
+def dial_wave(args_list, wait_s=None, workers=50):
+    """Dial in parallel, collecting whatever finished within wait_s
+    (None = wait for all, old behaviour). Unfinished entries stay None;
+    their threads end on their own and the caller exits via os._exit
+    after saving state, so a hung dial cannot hold the round open."""
+    from concurrent.futures import as_completed
+    out = [None] * len(args_list)
+    if not args_list:
+        return out
+    ex = ThreadPoolExecutor(min(workers, len(args_list)))
+    futs = {ex.submit(dial, a): i for i, a in enumerate(args_list)}
+    try:
+        for fut in as_completed(futs, timeout=wait_s):
+            try:
+                out[futs[fut]] = fut.result()
+            except Exception:
+                out[futs[fut]] = None
+    except Exception:
+        print("dial wave wait cap hit, finished",
+              sum(1 for r in out if r), "/", len(out), flush=True)
+    ex.shutdown(wait=False, cancel_futures=True)
+    return out
+
+def official_entries(country, exclude_ips, deadline=None):
     """Current VPN Gate official API list (CSV, config inline base64).
     TCP and UDP configs both count as candidates. Empty on any failure:
     the mirror pool alone must keep working."""
     txt = None
     for url in OFFICIAL:
+        if _expired(deadline, 10):
+            print("official skipped, deadline", flush=True)
+            break
         try:
-            txt = get(url, 90)
+            txt = get(url, _cap(deadline, 45))
             break
         except Exception as e:
             print("official fail", url, e, flush=True)
@@ -310,17 +374,22 @@ def list_countries(exclude=EXCLUDE_COUNTRIES):
                 if x.get("country_code") and x.get("config"))
     return [cc for cc, _ in c.most_common() if cc not in exclude]
 
-def replenish(country, need, exclude_ips, mihomo):
+def replenish(country, need, exclude_ips, mihomo, deadline=None,
+              pc_top=150, max_cand=200):
     """Return up to `need` new clean proxy dicts for one country,
     fastest first. Pool capped at 1200 speed-sorted entries (raised from 350 on 2026-12-28: seen exclusion exhausted the 350 slice, risk-clean candidates fell 6->1 over runs #31-34), all-source
-    prefilter on top-150 IPs, at most 500 dial candidates per run."""
-    if country in EXCLUDE_COUNTRIES:
-        print(country, "excluded, skip", flush=True)
+    prefilter on top-pc_top IPs (default 150; reserve refill uses a
+    smaller slice to spare source quota), at most max_cand dial
+    candidates per run. With a deadline, each phase is time-capped and
+    partial results are returned instead of overrunning the round;
+    screening criteria are identical either way."""
+    if country in EXCLUDE_COUNTRIES or need <= 0:
+        print(country, "excluded or need<=0, skip", flush=True)
         return []
     seen = load_seen()
     seen_ips = set(seen.get(country) or [])
     base_exclude = set(exclude_ips) | BLOCKED_EXITS
-    d = json.loads(get(POOL, 60))
+    d = json.loads(get(POOL, _cap(deadline, 60)))
     rank = {"official": -1, "verified": 0, "unknown": 1, "failed": 2, None: 3}
     def build(excl):
         by = {}
@@ -332,7 +401,7 @@ def replenish(country, need, exclude_ips, mihomo):
                 continue
             if x["ip"] not in by or rank[st] < rank[(by[x["ip"]].get("vpn_probe") or {}).get("status")]:
                 by[x["ip"]] = x
-        off = official_entries(country, excl)
+        off = official_entries(country, excl, deadline)
         entries = list(by.values()) + off
         pool = sorted(entries, key=lambda y: (rank[(y.get("vpn_probe") or {}).get("status")],
                                                    -int(y.get("speed_bps") or 0),
@@ -352,7 +421,10 @@ def replenish(country, need, exclude_ips, mihomo):
         by, off, entries, pool = build(base_exclude)
     print(country, "pool", len(pool), "mirror", len(by), "official", len(off),
           "union_ip", len({x["ip"] for x in entries}), flush=True)
-    ia = ipapi_batch(sorted({x["ip"] for x in pool}))
+    if _expired(deadline, 30):
+        print(country, "RESULT REPLENISH deadline_hit phase=pool", flush=True)
+        return []
+    ia = ipapi_batch(sorted({x["ip"] for x in pool}), deadline)
     # Prefilter only: country must match (hosting/Business/home all OK).
     # The binding all-source risk gate runs on the dialed exit below.
     home = [x for x in pool if (a := ia.get(x["ip"])) and a["countryCode"] == country]
@@ -362,7 +434,7 @@ def replenish(country, need, exclude_ips, mihomo):
     # strictly): proxycheck top-150 fastest; ip-api/IP2 prefilter drops
     # only known-bad marks, unknown survives to the exit gate so a
     # source quota outage cannot wipe the candidate list.
-    pc = proxycheck(home_ips[:150])
+    pc = proxycheck(home_ips[:pc_top], deadline)
     # IPs a source actually answered for count as screened: without
     # this, every run re-checks the same fastest marked slice and
     # risk-clean candidates stay 0-4 (runs #35-46). Unanswered IPs
@@ -374,16 +446,16 @@ def replenish(country, need, exclude_ips, mihomo):
     # not answer for (quota out / beyond top-150) still enter as
     # candidates when IP2Location is clean and ip-api does not mark
     # proxy; the binding exit gate re-checks all three sources strictly.
-    rest = [ip for ip in home_ips[:250] if ip not in pc]
+    rest = [ip for ip in home_ips[:pc_top + 100] if ip not in pc]
     if rest:
-        ip2 = ip2location(rest)
+        ip2 = ip2location(rest, deadline)
         cand += [x for x in home if x["ip"] in ip2
                  and ip2[x["ip"]].get("is_proxy") is False
                  and (ia.get(x["ip"]) or {}).get("proxy") is not True]
         print(country, "proxycheck answered", len(pc),
               "three-source fallback candidates", len(cand),
               "of rest", len(rest), flush=True)
-    cand_ip2 = ip2location(list(dict.fromkeys(x["ip"] for x in cand)))
+    cand_ip2 = ip2location(list(dict.fromkeys(x["ip"] for x in cand)), deadline)
     cand = [x for x in cand
             if (cand_ip2.get(x["ip"]) or {}).get("is_proxy") is not True]
     if len(home) <= 200 and len(cand) < len(home):
@@ -393,14 +465,32 @@ def replenish(country, need, exclude_ips, mihomo):
         print(country, "small pool, dial all country-match", len(home),
               "instead of prefiltered", len(cand), flush=True)
         cand = list(home)
-    cand = cand[:200]
+    cand = cand[:max_cand]
     print(country, "risk-clean candidates", len(cand), flush=True)
     # Record screened candidate IPs so next run skips them (chen 2026-12-28).
     seen[country] = sorted(seen_ips | checked | {x["ip"] for x in cand})
     save_seen(seen)
     print(country, "seen now", len(seen[country]), flush=True)
-    with ThreadPoolExecutor(16) as ex:
-        fetched = [n for n in ex.map(fetch_node, cand) if n]
+    if _expired(deadline, 20):
+        print(country, "RESULT REPLENISH deadline_hit phase=prefilter", flush=True)
+        return []
+    fetched = []
+    if cand:
+        from concurrent.futures import as_completed
+        ex = ThreadPoolExecutor(16)
+        futs = [ex.submit(fetch_node, x) for x in cand]
+        wait_s = None if deadline is None else max(10, _remaining(deadline) * 0.25)
+        try:
+            for fut in as_completed(futs, timeout=wait_s):
+                try:
+                    n = fut.result()
+                except Exception:
+                    n = None
+                if n:
+                    fetched.append(n)
+        except Exception:
+            print(country, "fetch wait cap hit, got", len(fetched), flush=True)
+        ex.shutdown(wait=False, cancel_futures=True)
     seen_nodes, nodes = set(), []
     for n in fetched:
         k = (n["server"], n["port"], n["proto"])
@@ -409,16 +499,21 @@ def replenish(country, need, exclude_ips, mihomo):
             nodes.append(n)
     print(country, "nodes", len(nodes), "tcp", sum(1 for n in nodes if n["proto"] == "tcp"),
           "udp", sum(1 for n in nodes if n["proto"] == "udp"), flush=True)
-    with ThreadPoolExecutor(50) as ex:
-        res = list(ex.map(dial, [(i, n, mihomo) for i, n in enumerate(nodes)]))
-    ok = [(n, e, s) for n, e, s in res if e]
+    wait_s = None if deadline is None else max(15, _remaining(deadline) * 0.45)
+    res = dial_wave([(i, n, mihomo) for i, n in enumerate(nodes)], wait_s)
+    ok = [(n, e, s) for r in res if r for n, e, s in [r] if e]
     print(country, "dial ok", len(ok), "/", len(res), flush=True)
     if not ok:
         return []
     exits = sorted({e for _, e, _ in ok})
-    eia, epc = ipapi_batch(exits), proxycheck(exits)
-    fr = {ip: fraud(ip) for ip in exits}
-    eip2 = ip2location(exits)  # all-source gate needs IP2 for every exit
+    # Exit-gate sources in parallel: serial fraud alone used to eat
+    # minutes when many exits passed the dial.
+    with ThreadPoolExecutor(4) as ex:
+        f_ia = ex.submit(ipapi_batch, exits, deadline)
+        f_pc = ex.submit(proxycheck, exits, deadline)
+        f_fr = ex.submit(fraud_batch, exits, deadline)
+        f_ip2 = ex.submit(ip2location, exits, deadline)
+        eia, epc, fr, eip2 = f_ia.result(), f_pc.result(), f_fr.result(), f_ip2.result()
     good = []
     for n, e, s in ok:
         a = eia.get(e) or {}
@@ -455,10 +550,11 @@ def replenish(country, need, exclude_ips, mihomo):
         cand2.append((n, e, s, frv))
     stable = []
     if cand2:
-        with ThreadPoolExecutor(50) as ex:
-            res2 = list(ex.map(dial, [(1000 + i, n, mihomo)
-                                      for i, (n, e, s, frv) in enumerate(cand2)]))
-        for (n, e, s, frv), (_, e2, s2) in zip(cand2, res2):
+        wait_s = None if deadline is None else max(10, _remaining(deadline) - 5)
+        res2 = dial_wave([(1000 + i, n, mihomo)
+                          for i, (n, e, s, frv) in enumerate(cand2)], wait_s)
+        for (n, e, s, frv), r2 in zip(cand2, res2):
+            _, e2, s2 = r2 if r2 else (n, None, None)
             ok2 = bool(e2) and e2 == e and s and s2 \
                 and min(s, s2) >= 0.5 \
                 and min(s, s2) / max(s, s2) >= 0.3

@@ -18,7 +18,8 @@ from concurrent.futures import ThreadPoolExecutor
 import yaml
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from replenish import (proxycheck, pc_all_clean, pc_marked, ipapi_batch,
-                       ip2location, replenish, fraud, dial, BLOCKED_EXITS)
+                       ip2location, replenish, fraud, fraud_batch, dial,
+                       dial_wave, BLOCKED_EXITS)
 
 ROOT = os.environ.get("SEEDS_DIR", "rootfs/etc/app/seeds")
 MIHOMO = os.environ.get("MIHOMO", "mihomo")
@@ -37,7 +38,7 @@ def tcp_alive(p):
             pass
     return False
 
-def process(country, target):
+def process(country, target, deadline=None):
     path = os.path.join(ROOT, f"{country.lower()}.yaml")
     proxies = []
     if os.path.exists(path):
@@ -46,7 +47,9 @@ def process(country, target):
     ips = [p["server"] for p in proxies]
     with ThreadPoolExecutor(24) as ex:
         alive = list(ex.map(tcp_alive, proxies))
-    pc, ia, ip2 = proxycheck(ips), ipapi_batch(ips), ip2location(ips)
+    pc, ia, ip2 = (proxycheck(ips, deadline),
+                   ipapi_batch(ips, deadline), ip2location(ips, deadline))
+    fr_all = fraud_batch(ips, deadline)
     keep, dropped, drop_kinds = [], [], []
     seed_clean_n = 0
     seed_three_n = 0
@@ -76,7 +79,7 @@ def process(country, target):
             bad.append("ip2-proxy")
         elif not e2 or e2.get("is_proxy") is not False:
             unknown.append("ip2-unknown")
-        fr = fraud(p["server"])
+        fr = fr_all.get(p["server"])
         if fr is not None and fr >= 30:
             bad.append(f"fraud={fr}")
         elif fr is None:
@@ -115,15 +118,19 @@ def process(country, target):
     # >= MIN_MBPS and no collapse between dials. Exit risk gate:
     # a known mark on the dialed exit drops the seed.
     if keep:
-        with ThreadPoolExecutor(24) as ex:
-            d1 = list(ex.map(dial, [(i, p, MIHOMO)
-                                    for i, p in enumerate(keep)]))
-        with ThreadPoolExecutor(24) as ex:
-            d2 = list(ex.map(dial, [(100 + i, p, MIHOMO)
-                                    for i, p in enumerate(keep)]))
+        import time as _time
+        def _wait(frac):
+            return None if deadline is None else max(
+                10, (deadline - _time.time()) * frac)
+        d1 = [r if r else (p, None, None) for r, p in zip(
+            dial_wave([(i, p, MIHOMO) for i, p in enumerate(keep)],
+                      _wait(0.35), workers=24), keep)]
+        d2 = [r if r else (p, None, None) for r, p in zip(
+            dial_wave([(100 + i, p, MIHOMO) for i, p in enumerate(keep)],
+                      _wait(0.5), workers=24), keep)]
         exits = list({e for _, e, _ in d1 + d2 if e})
-        epc = proxycheck(exits) if exits else {}
-        eia = ipapi_batch(exits) if exits else {}
+        epc = proxycheck(exits, deadline) if exits else {}
+        eia = ipapi_batch(exits, deadline) if exits else {}
         stable = []
         for p, (_, e1, s1), (_, e2, s2) in zip(keep, d1, d2):
             why = []
@@ -159,7 +166,8 @@ def process(country, target):
     need = max(target - len(keep), 0)
     added = []
     if need:
-        added = replenish(country, need, set(ips), MIHOMO)
+        added = replenish(country, need, set(ips), MIHOMO,
+                          deadline=deadline)
         keep.extend(added)
     # Naming keeps the home label strict (chen 2026-12-28 18:28): only
     # exit type Residential is "-home-"; Business/hosting/unknown are
