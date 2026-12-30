@@ -1,5 +1,5 @@
 {
- "ts": 1798656806,
+ "ts": 1798657435,
  "alive_before": 12,
  "dead": 0,
  "total": 12,
@@ -13,8 +13,8 @@
  "reserve_before": 10,
  "topped_from_reserve": 0,
  "screened_added": 0,
- "reserve_refilled": 0,
+ "reserve_refilled": 1,
  "replenish_s": 0,
- "total_s": 23,
- "run_id": "52817447496"
+ "total_s": 150,
+ "run_id": "52818867082"
 }
