@@ -200,12 +200,21 @@ def main():
             exclude = ({n["server"] for n in nodes}
                        | {n["server"] for n in final}
                        | {n["server"] for n in reserve})
-            try:
-                new = replenish("JP", want, exclude, MIHOMO,
-                                deadline=r_deadline)
-            except Exception as e:
-                print(f"RESULT LOOP screen_error={type(e).__name__}", flush=True)
-                new = []
+            # Retry with the next candidate slice (seen rotates) while
+            # the 5-minute replenish budget still has room: one slice
+            # often yields fewer clean dials than needed.
+            for _attempt in range(3):
+                if len(new) >= want or time.time() >= r_deadline - 60:
+                    break
+                try:
+                    more = replenish("JP", want - len(new),
+                                     exclude | {n["server"] for n in new},
+                                     MIHOMO, deadline=r_deadline)
+                except Exception as e:
+                    print(f"RESULT LOOP screen_error={type(e).__name__}",
+                          flush=True)
+                    break
+                new.extend(more)
             for n in new:
                 n["added_ts"] = int(time.time())
                 n["name"] = "JP-reserve"
@@ -253,14 +262,22 @@ def main():
         want = RESERVE_TARGET - len(reserve)
         exclude = ({n["server"] for n in formal}
                    | {n["server"] for n in reserve})
-        try:
-            new = replenish("JP", want, exclude, MIHOMO,
-                            deadline=total_deadline - 10,
-                            pc_top=60, max_cand=80)
-        except Exception as e:
-            print(f"RESULT LOOP reserve_refill_error={type(e).__name__}",
-                  flush=True)
-            new = []
+        # Same slice size as formal screening: a 60-IP proxycheck slice
+        # yielded 4 candidates / 0 dials on the first live round
+        # (2026-12-30 run 94). Retry next slices while budget remains.
+        new = []
+        for _attempt in range(3):
+            if len(new) >= want or time.time() >= total_deadline - 100:
+                break
+            try:
+                more = replenish("JP", want - len(new),
+                                 exclude | {n["server"] for n in new},
+                                 MIHOMO, deadline=total_deadline - 10)
+            except Exception as e:
+                print(f"RESULT LOOP reserve_refill_error={type(e).__name__}",
+                      flush=True)
+                break
+            new.extend(more)
         for n in new:
             n["added_ts"] = int(time.time())
             n["name"] = "JP-reserve"

@@ -41,44 +41,67 @@ def _expired(deadline, margin=0):
     return r is not None and r <= margin
 
 def ipapi_batch(ips, deadline=None):
-    out = {}
-    for i in range(0, len(ips), 100):
-        if _expired(deadline, 3):
-            print("ipapi deadline, partial", len(out), flush=True)
-            break
-        chunk = ips[i:i+100]
+    """Batch ip-api, probe chunk first: when ip-api is timing out
+    (2026-12-30 run 95: 12 chunks x 3 retries burned 298s, 0
+    candidates) fail fast with {} instead of serially retrying every
+    chunk. Healthy path: probe + remaining chunks 4-parallel."""
+    chunks = [ips[i:i+100] for i in range(0, len(ips), 100)]
+    if not chunks:
+        return {}
+    def one(chunk, attempts):
         payload = json.dumps([{"query": ip, "fields": "status,countryCode,city,isp,hosting,proxy,query"} for ip in chunk]).encode()
-        for attempt in range(3):
+        for attempt in range(attempts):
+            if _expired(deadline, 3):
+                return None
             try:
-                for a in json.loads(get("http://ip-api.com/batch", _cap(deadline, 30), payload, {"Content-Type": "application/json"})):
-                    if a.get("status") == "success":
-                        out[a["query"]] = a
-                break
+                return {a["query"]: a for a in json.loads(
+                    get("http://ip-api.com/batch", _cap(deadline, 15),
+                        payload, {"Content-Type": "application/json"}))
+                    if a.get("status") == "success"}
             except Exception as e:
                 print("ipapi fail", attempt, e, flush=True)
-                if _expired(deadline, 6):
-                    break
-                time.sleep(min(4, _cap(deadline, 4)))
-        if not _expired(deadline, 2):
-            time.sleep(1)
+                if attempt + 1 < attempts and not _expired(deadline, 6):
+                    time.sleep(2)
+        return None
+    first = one(chunks[0], 2)
+    if first is None:
+        print("ipapi down, fail-fast partial 0", flush=True)
+        return {}
+    out = dict(first)
+    if len(chunks) > 1:
+        with ThreadPoolExecutor(min(4, len(chunks) - 1)) as ex:
+            for r in ex.map(lambda c: one(c, 2), chunks[1:]):
+                if r:
+                    out.update(r)
     return out
 
 def proxycheck(ips, deadline=None):
-    out = {}
-    for i in range(0, len(ips), 10):
+    """Probe chunk first (fail-fast to {} so the three-source fallback
+    engages), remaining chunks 3-parallel."""
+    chunks = [ips[i:i+10] for i in range(0, len(ips), 10)]
+    if not chunks:
+        return {}
+    def one(chunk):
         if _expired(deadline, 3):
-            print("proxycheck deadline, partial", len(out), flush=True)
-            break
-        chunk = ips[i:i+10]
+            return None
         try:
-            j = json.loads(get(f"https://proxycheck.io/v2/{','.join(chunk)}?vpn=1&risk=1", _cap(deadline, 40)))
-            for ip in chunk:
-                if ip in j:
-                    out[ip] = j[ip]
+            j = json.loads(get(
+                f"https://proxycheck.io/v2/{','.join(chunk)}?vpn=1&risk=1",
+                _cap(deadline, 20)))
+            return {ip: j[ip] for ip in chunk if ip in j}
         except Exception as e:
             print("proxycheck fail", e, flush=True)
-        if not _expired(deadline, 2):
-            time.sleep(1)
+            return None
+    first = one(chunks[0])
+    if first is None:
+        print("proxycheck down/quota, fail-fast partial 0", flush=True)
+        return {}
+    out = dict(first)
+    if len(chunks) > 1:
+        with ThreadPoolExecutor(min(3, len(chunks) - 1)) as ex:
+            for r in ex.map(one, chunks[1:]):
+                if r:
+                    out.update(r)
     return out
 
 PROTOCOL_TYPES = {"openvpn", "shadowsocks", "vpn", "proxy", "tor",
@@ -94,11 +117,11 @@ def pc_all_clean(v):
             and str(v["type"]).lower() not in PROTOCOL_TYPES)
 
 def fraud(ip, deadline=None):
-    for attempt in range(3):
+    for attempt in range(3 if deadline is None else 2):
         if _expired(deadline, 2):
             return None
         try:
-            h = get(f"https://scamalytics.com/ip/{ip}", _cap(deadline, 20))
+            h = get(f"https://scamalytics.com/ip/{ip}", _cap(deadline, 15))
             m = re.search(r"Fraud Score:\s*(\d+)", h)
             if m:
                 return int(m.group(1))
@@ -123,19 +146,19 @@ def ip2location(ips, deadline=None):
     returns {ip: entry} with is_proxy flag. Empty on failure."""
     def one(ip):
         try:
-            j = json.loads(get(f"https://api.ip2location.io/?ip={ip}", _cap(deadline, 15)))
+            j = json.loads(get(f"https://api.ip2location.io/?ip={ip}", _cap(deadline, 10)))
             return ip, j if "is_proxy" in j else None
         except Exception:
             return ip, None
     out = {}
     ips = list(dict.fromkeys(ips))
-    for attempt in range(3):
+    for attempt in range(3 if deadline is None else 2):
         todo = [ip for ip in ips if ip not in out]
         if not todo or _expired(deadline, 3):
             break
         if attempt:
             time.sleep(min(5 * attempt, _cap(deadline, 5 * attempt)))
-        with ThreadPoolExecutor(4) as ex:
+        with ThreadPoolExecutor(8) as ex:
             for ip, j in ex.map(one, todo):
                 if j:
                     out[ip] = j
@@ -320,7 +343,7 @@ def official_entries(country, exclude_ips, deadline=None):
             print("official skipped, deadline", flush=True)
             break
         try:
-            txt = get(url, _cap(deadline, 45))
+            txt = get(url, _cap(deadline, 30))
             break
         except Exception as e:
             print("official fail", url, e, flush=True)
@@ -424,11 +447,15 @@ def replenish(country, need, exclude_ips, mihomo, deadline=None,
     if _expired(deadline, 30):
         print(country, "RESULT REPLENISH deadline_hit phase=pool", flush=True)
         return []
-    ia = ipapi_batch(sorted({x["ip"] for x in pool}), deadline)
+    ia = ipapi_batch(list(dict.fromkeys(x["ip"] for x in pool[:600])), deadline)
     # Prefilter only: country must match (hosting/Business/home all OK).
     # The binding all-source risk gate runs on the dialed exit below.
     home = [x for x in pool if (a := ia.get(x["ip"])) and a["countryCode"] == country]
     print(country, "ip-api country-match", len(home), flush=True)
+    if not home:
+        print(country, "RESULT REPLENISH no country-match (ip-api down?)",
+              flush=True)
+        return []
     home_ips = list(dict.fromkeys(x["ip"] for x in home))
     # All-source prefilter on entry IP (binding gate re-checks the exit
     # strictly): proxycheck top-150 fastest; ip-api/IP2 prefilter drops
