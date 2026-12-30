@@ -1,11 +1,11 @@
 {
- "ts": 1798664837,
- "alive_before": 11,
- "dead": 1,
+ "ts": 1798665472,
+ "alive_before": 12,
+ "dead": 0,
  "total": 12,
  "replenished": false,
  "pool_after": 12,
- "alive_after": 11,
+ "alive_after": 12,
  "threshold_dead": 2,
  "blocked_removed": false,
  "reserve_count": 10,
@@ -15,6 +15,6 @@
  "screened_added": 0,
  "reserve_refilled": 0,
  "replenish_s": 0,
- "total_s": 32,
- "run_id": "52839981105"
+ "total_s": 27,
+ "run_id": "52841775116"
 }
