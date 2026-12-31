@@ -42,9 +42,11 @@ MIHOMO = os.environ.get("MIHOMO", "mihomo")
 KEYS = ["name", "type", "server", "port", "proto", "cipher", "auth",
         "ca", "cert", "key"]
 META_KEYS = ["_exit_type", "_risk_src", "added_ts", "checked_ts",
-             "speed_mbps", "speed_ts"]
+             "speed_mbps", "speed_ts", "latency_ms", "latency_ts"]
 SLOW_FLOOR_MBPS = 2.0
 SLOW_MEDIAN_RATIO = 0.35  # clearly slow vs pool, avoids churn on noise
+LATENCY_FLOOR_MS = 800   # Actions->JP tunnel latency; above = sluggish
+LATENCY_MEDIAN_RATIO = 2.0  # or clearly worse than pool median
 
 reserve = []  # list of proxy dicts (+ meta), encrypted in state.enc
 
@@ -82,7 +84,7 @@ def save_state():
             continue
         seen_servers.add(n["server"])
         clean_reserve.append({k: n[k] for k in KEYS + META_KEYS if k in n})
-    clean_reserve.sort(key=lambda n: -(n.get("speed_mbps") or 0))
+    clean_reserve.sort(key=lambda n: -score(n.get("speed_mbps"), n.get("latency_ms")))
     reserve[:] = clean_reserve[:RESERVE_TARGET]
     files["reserve.json"] = json.dumps(clean_reserve).encode()
     open("state.enc", "wb").write(encrypt_bundle(files))
@@ -169,8 +171,22 @@ def slow_cut(speeds):
         return None
     return round(max(SLOW_FLOOR_MBPS, st["median"] * SLOW_MEDIAN_RATIO), 1)
 
+def latency_cut(lats):
+    st = speed_stats(lats)
+    if st["measured"] < 6 or st["median"] is None:
+        return None
+    return round(max(LATENCY_FLOOR_MS,
+                     st["median"] * LATENCY_MEDIAN_RATIO))
+
+def score(mbps, lat):
+    """Speed+latency composite: full speed at 0ms, halved at 1000ms."""
+    if mbps is None:
+        return 0
+    return mbps / (1 + (lat or 500) / 1000)
+
 def sort_by_speed(nodes):
-    nodes.sort(key=lambda n: -(n.get("speed_mbps") or 0))
+    nodes.sort(key=lambda n: -score(n.get("speed_mbps"),
+                                    n.get("latency_ms")))
     return nodes
 
 def main():
@@ -203,77 +219,101 @@ def main():
     cut = slow_cut(pool_speeds)
     slow_present = sum(1 for x in pool_speeds
                        if cut is not None and x is not None and x < cut)
+    pool_lats = [r[4] for r in res if r[1]]
+    lstats = speed_stats(pool_lats)
+    lcut = latency_cut(pool_lats)
+    lat_present = sum(1 for x in pool_lats
+                      if lcut is not None and x is not None and x > lcut)
     print(f"RESULT LOOP speed measured={pstats['measured']} "
           f"min={pstats['min']} median={pstats['median']} "
-          f"max={pstats['max']} slow_cut={cut} slow={slow_present}",
-          flush=True)
+          f"max={pstats['max']} slow_cut={cut} slow={slow_present} "
+          f"latency_ms min={lstats['min']} median={lstats['median']} "
+          f"max={lstats['max']} latency_cut={lcut} "
+          f"high_latency={lat_present}", flush=True)
     trigger = (dead >= 2 or blocked_present or force
-               or len(nodes) < TARGET or slow_present > 0)
+               or len(nodes) < TARGET or slow_present > 0
+               or lat_present > 0)
     reserve_before = len(reserve)
     replenished = False
     pool_after = len(nodes)
     alive_after = alive  # true live count in formal pool after round
     formal = list(nodes)
-    topped = screened_added = refilled = slow_removed = 0
+    topped = screened_added = refilled = slow_removed = lat_removed = 0
     replenish_s = 0
 
     if trigger:
         r_start = time.time()
         r_deadline = min(r_start + REPLENISH_BUDGET_S, total_deadline - 15)
-        keepers = [[n, r[3], r[2]] for n, r in zip(nodes, res)
+        keepers = [[n, r[3], r[2], r[4]] for n, r in zip(nodes, res)
                    if r[1] and n.get("server") not in BLOCKED_EXITS
                    and r[3] not in BLOCKED_EXITS]
         # Confirm-dial keepers and dial the whole reserve in one wave:
         # a keeper that fails its second dial is dead, a reserve node
         # that fails (or is slow/blocked) leaves the reserve.
-        jobs = [(j, n) for j, (n, _, _) in enumerate(keepers)]
+        jobs = [(j, n) for j, (n, _, _, _) in enumerate(keepers)]
         jobs += [(100 + j, n) for j, n in enumerate(reserve)]
         dres = dial_many(jobs)
         k_dres, r_dres = dres[:len(keepers)], dres[len(keepers):]
         confirmed = []
-        for (n, _, s), (_, al, s2, e2) in zip(keepers, k_dres):
+        for (n, _, s, lat), (_, al, s2, e2, lat2) in zip(keepers, k_dres):
             if al and e2 not in BLOCKED_EXITS:
                 speeds = [x for x in (s, s2) if x is not None]
-                confirmed.append([n, e2, max(speeds) if speeds else None])
+                lats = [x for x in (lat, lat2) if x is not None]
+                confirmed.append([n, e2, max(speeds) if speeds else None,
+                                  min(lats) if lats else None])
             else:
                 print("RESULT LOOP keeper_confirm_failed=1", flush=True)
         passing_pre = []
-        for n, (_, al, s2, e2) in zip(reserve, r_dres):
+        for n, (_, al, s2, e2, lat2) in zip(reserve, r_dres):
             if (al and e2 not in BLOCKED_EXITS
                     and n.get("server") not in BLOCKED_EXITS
                     and s2 is not None and s2 >= 0.5):
-                passing_pre.append([n, e2, s2])
-        passing_pre.sort(key=lambda t: -t[2])
+                passing_pre.append([n, e2, s2, lat2])
+        passing_pre.sort(key=lambda t: -score(t[2], t[3]))
         # One combined risk check for keepers+reserve: two sequential
         # calls doubled the ip-api timeout burn (runs 136/137).
         tagged = ([it + ["k"] for it in confirmed]
                   + [it + ["r"] for it in passing_pre])
         checked = exit_risk_filter(tagged,
                                    min(r_deadline, time.time() + 75))
-        keepers = [it[:3] for it in checked if it[3] == "k"]
-        passing = [it[:3] for it in checked if it[3] == "r"]
-        passing.sort(key=lambda t: -(t[2] or 0))
+        keepers = [it[:4] for it in checked if it[4] == "k"]
+        passing = [it[:4] for it in checked if it[4] == "r"]
+        passing.sort(key=lambda t: -score(t[2], t[3]))
         # Speed selection (chen 2026-12-31): formal+reserve compete,
         # fastest TARGET stay formal (sorted fast-first), the rest go
         # to reserve fast-first capped at target. A slow keeper is
         # swapped out only when a reserve node measured faster.
-        for n, _, sp in keepers + passing:
+        for n, _, sp, lat in keepers + passing:
             if sp is not None:
                 n["speed_mbps"] = sp
                 n["speed_ts"] = int(time.time())
+            if lat is not None:
+                n["latency_ms"] = lat
+                n["latency_ts"] = int(time.time())
         cand = ([it + ["k"] for it in keepers]
                 + [it + ["r"] for it in passing])
-        cand.sort(key=lambda t: -(t[2] or 0))
+        # High-latency candidates rank last (only fill formal pool if
+        # not enough low-latency nodes: pool never shrinks for this),
+        # within each band speed+latency composite decides.
+        cand.sort(key=lambda t: (
+            1 if (lcut is not None and t[3] is not None
+                  and t[3] > lcut) else 0,
+            -score(t[2], t[3])))
         chosen_items, leftover_items = cand[:TARGET], cand[TARGET:]
-        topped = sum(1 for it in chosen_items if it[3] == "r")
-        slow_removed = sum(1 for it in leftover_items if it[3] == "k"
+        topped = sum(1 for it in chosen_items if it[4] == "r")
+        slow_removed = sum(1 for it in leftover_items if it[4] == "k"
                            and cut is not None and it[2] is not None
                            and it[2] < cut)
-        final = [n for n, _, _, _ in chosen_items]
-        reserve[:] = [n for n, _, _, _ in leftover_items][:RESERVE_TARGET]
+        lat_removed = sum(1 for it in leftover_items if it[4] == "k"
+                          and lcut is not None and it[3] is not None
+                          and it[3] > lcut)
+        final = [n for n, _, _, _, _ in chosen_items]
+        reserve[:] = [n for n, _, _, _, _ in leftover_items][:RESERVE_TARGET]
         print(f"RESULT LOOP speed_select topped={topped} "
               f"slow_removed={slow_removed} "
-              f"formal_speeds={[it[2] for it in chosen_items]}",
+              f"high_latency_removed={lat_removed} "
+              f"formal_speeds={[it[2] for it in chosen_items]} "
+              f"formal_latency_ms={[it[3] for it in chosen_items]}",
               flush=True)
         new, short = [], 0
         if len(final) < TARGET and time.time() < r_deadline - 20:
@@ -320,11 +360,14 @@ def main():
             # alive-only formal + reserve top-up strictly dominates
             # keeping the original pool with its dead nodes.
             fill = passing_pre[:max(TARGET - len(confirmed), 0)]
-            for n, _, sp in confirmed + fill:
+            for n, _, sp, lat in confirmed + fill:
                 if sp is not None:
                     n["speed_mbps"] = sp
+                if lat is not None:
+                    n["latency_ms"] = lat
             merged = sort_by_speed(
-                [n for n, _, _ in confirmed] + [n for n, _, _ in fill])
+                [n for n, _, _, _ in confirmed]
+                + [n for n, _, _, _ in fill])
             print(f"RESULT LOOP guard=merged-alive final={len(final)} "
                   f"merged={len(merged)}", flush=True)
             formal = write_pool(merged)
@@ -333,7 +376,7 @@ def main():
             topped = len(fill)
             screened_added = 0
             reserve[:] = sort_by_speed(
-                [n for n, _, _ in passing_pre[len(fill):]] + new
+                [n for n, _, _, _ in passing_pre[len(fill):]] + new
             )[:RESERVE_TARGET]
             replenished = True
         else:
@@ -344,8 +387,8 @@ def main():
             print(f"RESULT LOOP guard=kept-original final={len(final)}",
                   flush=True)
             reserve[:] = sort_by_speed(
-                [n for n, _, _ in passing] + new)[:RESERVE_TARGET]
-            topped = screened_added = slow_removed = 0
+                [n for n, _, _, _ in passing] + new)[:RESERVE_TARGET]
+            topped = screened_added = slow_removed = lat_removed = 0
             pool_after = len(nodes)
         replenish_s = round(time.time() - r_start)
         print(f"RESULT LOOP topup topped_from_reserve={topped} "
@@ -362,12 +405,15 @@ def main():
                         or n.get("added_ts") or 0)[:4]
         dres = dial_many([(200 + j, n) for j, n in enumerate(oldest)])
         dead_servers = set()
-        for n, (_, al, sp, e2) in zip(oldest, dres):
+        for n, (_, al, sp, e2, lat) in zip(oldest, dres):
             if al and e2 not in BLOCKED_EXITS and (sp is None or sp >= 0.5):
                 n["checked_ts"] = int(time.time())
                 if sp is not None:
                     n["speed_mbps"] = sp
                     n["speed_ts"] = int(time.time())
+                if lat is not None:
+                    n["latency_ms"] = lat
+                    n["latency_ts"] = int(time.time())
             else:
                 dead_servers.add(n["server"])
         if dead_servers:
@@ -424,6 +470,13 @@ def main():
               "slow_cut_mbps": cut,
               "slow_present": slow_present,
               "slow_removed": slow_removed,
+              "latency_measured": lstats["measured"],
+              "latency_min_ms": lstats["min"],
+              "latency_median_ms": lstats["median"],
+              "latency_max_ms": lstats["max"],
+              "latency_cut_ms": lcut,
+              "high_latency_present": lat_present,
+              "high_latency_removed": lat_removed,
               "reserve_speed_median_mbps": speed_stats(
                   [n.get("speed_mbps") for n in reserve])["median"],
               "replenish_s": replenish_s,

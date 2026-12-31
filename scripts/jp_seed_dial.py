@@ -31,7 +31,7 @@ def dial(args):
     logf = open(os.path.join(tmp, "mihomo.log"), "w")
     p = subprocess.Popen([MIHOMO, "-f", cfg, "-d", tmp], stdout=logf,
                          stderr=subprocess.STDOUT, env=env)
-    exit_ip, mbps = None, None
+    exit_ip, mbps, latency_ms = None, None, None
     try:
         time.sleep(1.5)
         for _ in range(2):
@@ -46,6 +46,26 @@ def dial(args):
                 break
             time.sleep(0.5)
         if exit_ip:
+            # Latency: 3x generate_204 through the tunnel, median ms.
+            # This is Actions->node->gstatic, a relative ranking signal
+            # for in-use responsiveness, not chen's absolute ping.
+            samples = []
+            for _ in range(3):
+                r = subprocess.run(
+                    ["curl", "-s", "-m", "5", "-o", "/dev/null", "-w",
+                     "%{time_total} %{http_code}",
+                     "-x", f"socks5://127.0.0.1:{port}",
+                     "http://www.gstatic.com/generate_204"],
+                    capture_output=True, text=True, env=env)
+                try:
+                    t, code = r.stdout.split()
+                    if code in ("204", "200"):
+                        samples.append(float(t) * 1000)
+                except Exception:
+                    pass
+            if samples:
+                samples.sort()
+                latency_ms = round(samples[len(samples) // 2])
             r = subprocess.run(
                 ["curl", "-s", "-m", "12", "-o", "/dev/null", "-w",
                  "%{speed_download} %{size_download}",
@@ -67,8 +87,8 @@ def dial(args):
             p.kill()
         logf.close()
     print(f"RESULT JPSEED name={name} alive={1 if exit_ip else 0} "
-          f"mbps={mbps}", flush=True)
-    return name, bool(exit_ip), mbps, exit_ip
+          f"mbps={mbps} latency_ms={latency_ms}", flush=True)
+    return name, bool(exit_ip), mbps, exit_ip, latency_ms
 
 def main():
     t0 = time.time()
@@ -80,9 +100,9 @@ def main():
     alive = [r for r in res if r[1]]
     print(f"RESULT JPSEED alive={len(alive)} dead={len(res)-len(alive)} "
           f"total={len(res)} elapsed_s={round(time.time()-t0)}", flush=True)
-    for name, ok, mbps, _exit in res:
+    for name, ok, mbps, _exit, lat in res:
         print(f"RESULT JPSEED_NODE name={name} alive={1 if ok else 0} "
-              f"mbps={mbps}", flush=True)
+              f"mbps={mbps} latency_ms={lat}", flush=True)
 
 if __name__ == "__main__":
     main()
