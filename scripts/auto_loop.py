@@ -45,8 +45,8 @@ META_KEYS = ["_exit_type", "_risk_src", "added_ts", "checked_ts",
              "speed_mbps", "speed_ts", "latency_ms", "latency_ts"]
 SLOW_FLOOR_MBPS = 2.0
 SLOW_MEDIAN_RATIO = 0.35  # clearly slow vs pool, avoids churn on noise
-LATENCY_FLOOR_MS = 800   # Actions->JP tunnel latency; above = sluggish
-LATENCY_MEDIAN_RATIO = 2.0  # or clearly worse than pool median
+LATENCY_FLOOR_MS = 400  # measured pool 215-264ms 2026-12-31   # Actions->JP tunnel latency; above = sluggish
+LATENCY_MEDIAN_RATIO = 1.8  # or clearly worse than pool median
 
 reserve = []  # list of proxy dicts (+ meta), encrypted in state.enc
 
