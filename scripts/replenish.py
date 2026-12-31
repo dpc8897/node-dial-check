@@ -49,7 +49,7 @@ def ipapi_batch(ips, deadline=None):
     if not chunks:
         return {}
     def one(chunk, attempts):
-        payload = json.dumps([{"query": ip, "fields": "status,countryCode,city,isp,hosting,proxy,query"} for ip in chunk]).encode()
+        payload = json.dumps([{"query": ip, "fields": "status,countryCode,city,isp,org,as,hosting,proxy,query"} for ip in chunk]).encode()
         for attempt in range(attempts):
             if _expired(deadline, 3):
                 return None
@@ -379,7 +379,17 @@ EXCLUDE_COUNTRIES = {"CN", "HK", "TW"}
 # Exit IPs chen's FlClash flagged 风险 (its risk DB source is not
 # checkable from here): never admit a node dialing out via these,
 # and seed recheck drops any seed whose dialed exit matches.
-BLOCKED_EXITS = {"133.123.164.14", "119.244.197.254", "111.217.25.139", "175.132.193.61", "119.150.56.180", "180.53.69.80", "180.145.119.77", "126.80.182.134", "124.143.110.37", "217.178.27.181", "126.83.108.29"}  # + ASAHI Net flagged, Open Computer Muse region-locked 2026-12-30
+BLOCKED_EXITS = {"133.123.164.14", "119.244.197.254", "111.217.25.139", "175.132.193.61", "119.150.56.180", "180.53.69.80", "180.145.119.77", "126.80.182.134", "124.143.110.37", "217.178.27.181", "126.83.108.29", "123.219.119.164"}  # + ASAHI Net flagged, Open Computer Muse region-locked 2026-12-30
+
+# Orgs Muse region-locks wholesale (Open Computer Network = OCN,
+# NTT AS4713 org field; locked 180.53.69.80 2026-12-30 and
+# 123.219.119.164 2026-12-31, both FlClash 住宅+优). Excluding the
+# org costs ~122/2024 JP candidates (~6%, measured 2026-12-31),
+# plenty remain. Org-exact, not whole AS4713 (other NTT orgs stay).
+BLOCKED_ORGS = {"open computer network"}
+
+def blocked_org(ia_entry):
+    return str((ia_entry or {}).get("org") or "").strip().lower() in BLOCKED_ORGS
 
 SEEN_PATH = os.path.join(os.environ.get("SEEDS_DIR", "rootfs/etc/app/seeds"), "seen.json")
 
@@ -457,7 +467,7 @@ def replenish(country, need, exclude_ips, mihomo, deadline=None,
     ia = ipapi_batch(list(dict.fromkeys(x["ip"] for x in pool[:600])), deadline)
     # Prefilter only: country must match (hosting/Business/home all OK).
     # The binding all-source risk gate runs on the dialed exit below.
-    home = [x for x in pool if (a := ia.get(x["ip"])) and a["countryCode"] == country]
+    home = [x for x in pool if (a := ia.get(x["ip"])) and a["countryCode"] == country and not blocked_org(a)]
     print(country, "ip-api country-match", len(home), flush=True)
     if not home and pool:
         # ip-api down: pool entries already carry the mirror/official
@@ -567,6 +577,9 @@ def replenish(country, need, exclude_ips, mihomo, deadline=None,
             continue
         if e in BLOCKED_EXITS:
             print("RISK", country, e, False, "flclash-flagged-exit", flush=True)
+            continue
+        if blocked_org(a):
+            print("RISK", country, e, False, "blocked-org", flush=True)
             continue
         clean, src = risk_clean(e, a, epc.get(e), fr.get(e), eip2.get(e))
         print("RISK", country, e, clean, src, flush=True)

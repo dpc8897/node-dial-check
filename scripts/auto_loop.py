@@ -29,7 +29,7 @@ import yaml
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from state_crypto import encrypt_bundle, decrypt_bundle
 import jp_seed_dial
-from replenish import (BLOCKED_EXITS, replenish, proxycheck, ipapi_batch,
+from replenish import (BLOCKED_EXITS, blocked_org, replenish, proxycheck, ipapi_batch,
                        fraud_batch, pc_marked)
 
 SEEDS = "rootfs/etc/app/seeds"
@@ -139,7 +139,7 @@ def exit_risk_filter(items, deadline):
         u_pc += pc.get(e) is None
         u_ia += ia.get(e) is None
         u_fr += fr.get(e) is None
-        if e in BLOCKED_EXITS or (bad_pc + bad_ia + bad_fr) >= 2:
+        if e in BLOCKED_EXITS or blocked_org(ia.get(e)) or (bad_pc + bad_ia + bad_fr) >= 2:
             dropped += 1
         else:
             keep.append(it)
@@ -184,6 +184,13 @@ def main():
     blocked_present = any(
         n.get("server") in BLOCKED_EXITS or r[3] in BLOCKED_EXITS
         for n, r in zip(nodes, res))
+    if not blocked_present:
+        _exits = [r[3] for r in res if r[3]]
+        if _exits:
+            _ia = ipapi_batch(_exits, time.time() + 30)
+            if any(blocked_org(_ia.get(e)) for e in _exits):
+                blocked_present = True
+                print("RESULT LOOP blocked_org_present=1", flush=True)
     print(f"RESULT LOOP alive_before={alive} dead={dead} total={len(res)} "
           f"reserve={len(reserve)}", flush=True)
     if blocked_present:
