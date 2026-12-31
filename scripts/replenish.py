@@ -605,6 +605,8 @@ def replenish(country, need, exclude_ips, mihomo, deadline=None,
             print("REDIAL", country, n["server"], "exit", e2, "mbps", s2,
                   "stable" if ok2 else "UNSTABLE", flush=True)
             if ok2:
+                n = dict(n, speed_mbps=min(s, s2),
+                         speed_ts=int(time.time()))
                 stable.append((-(min(s or 0, s2 or 0)), frv, n))
     stable.sort(key=lambda t: (t[0], t[1]))
     print(country, "stable", len(stable), "/", len(cand2), flush=True)
