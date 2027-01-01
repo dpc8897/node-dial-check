@@ -379,7 +379,7 @@ EXCLUDE_COUNTRIES = {"CN", "HK", "TW"}
 # Exit IPs chen's FlClash flagged 风险 (its risk DB source is not
 # checkable from here): never admit a node dialing out via these,
 # and seed recheck drops any seed whose dialed exit matches.
-BLOCKED_EXITS = {"133.123.164.14", "119.244.197.254", "111.217.25.139", "175.132.193.61", "119.150.56.180", "180.53.69.80", "180.145.119.77", "126.80.182.134", "124.143.110.37", "217.178.27.181", "126.83.108.29", "123.219.119.164", "126.117.243.187", "114.183.229.143", "60.126.62.95", "122.131.251.197", "180.197.169.69"}  # + ASAHI Net flagged, Open Computer Muse region-locked 2026-12-30
+BLOCKED_EXITS = {"133.123.164.14", "119.244.197.254", "111.217.25.139", "175.132.193.61", "119.150.56.180", "180.53.69.80", "180.145.119.77", "126.80.182.134", "124.143.110.37", "217.178.27.181", "126.83.108.29", "123.219.119.164", "126.117.243.187", "114.183.229.143", "60.126.62.95", "122.131.251.197", "180.197.169.69", "114.19.189.11", "115.38.140.80", "218.110.245.248", "159.28.224.181", "126.36.92.138", "60.109.2.15", "217.178.28.252"}  # + ASAHI Net flagged, Open Computer Muse region-locked 2026-12-30
 
 # Orgs Muse region-locks wholesale (Open Computer Network = OCN,
 # NTT AS4713 org field; locked 180.53.69.80 2026-12-30 and
