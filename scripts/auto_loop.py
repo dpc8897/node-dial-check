@@ -92,15 +92,13 @@ def save_state():
 def write_pool(nodes):
     """Rename (home label stays strict: only exit type Residential, or
     a prior -home- name when type is unknown) and write jp.yaml."""
-    counters = {"home": 0, "node": 0}
     ordered = []
-    for p in nodes:
+    for i, p in enumerate(nodes, 1):
         t = p.get("_exit_type")
         label = "home" if t == "Residential" or (
             t is None and "-home-" in p.get("name", "")) else "node"
-        counters[label] += 1
         q = {k: p[k] for k in KEYS if k in p}
-        q["name"] = f"JP-{label}-{counters[label]}"
+        q["name"] = f"JP-{i:02d}-{label}"
         ordered.append(q)
     with open(f"{SEEDS}/jp.yaml", "w") as f:
         yaml.safe_dump({"proxies": ordered}, f, allow_unicode=True,
